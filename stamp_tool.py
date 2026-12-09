@@ -474,18 +474,20 @@ class App:
         grid = tk.Frame(body, bg=CARD)
         grid.pack(fill="x")
         grid.grid_columnconfigure(1, weight=1)
-        grid.grid_columnconfigure(3, weight=1)
 
-        tk.Label(grid, text="原抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=0, sticky="w")
+        tk.Label(grid, text="原抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
+            row=0, column=0, sticky="w")
         self.old_title_var = tk.StringVar(value="")
         tk.Entry(grid, textvariable=self.old_title_var, bg=CARD, fg=TEXT, relief="flat",
                  highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
-            row=0, column=1, sticky="ew", padx=(8, 14), ipady=4)
-        tk.Label(grid, text="新抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=2, sticky="w")
-        self.new_title_var = tk.StringVar(value="")
-        tk.Entry(grid, textvariable=self.new_title_var, bg=CARD, fg=TEXT, relief="flat",
-                 highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
-            row=0, column=3, sticky="ew", padx=(8, 0), ipady=4)
+            row=0, column=1, sticky="ew", padx=(8, 0), ipady=4)
+
+        tk.Label(grid, text="新抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
+            row=1, column=0, sticky="nw", pady=(8, 0))
+        self.new_title_text = tk.Text(grid, height=3, bg=CARD, fg=TEXT, relief="flat",
+                                      highlightbackground=BORDER, highlightthickness=1,
+                                      font=(FONT, 9), wrap="word", undo=True)
+        self.new_title_text.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
 
         row = tk.Frame(body, bg=CARD)
         row.pack(fill="x", pady=(10, 0))
@@ -495,15 +497,19 @@ class App:
         self.logo_lbl.pack(side="left", padx=(10, 0))
         self.button(row, "清除", self.clear_logo, "ghost").pack(side="right")
 
-        hint = tk.Label(body, text="原抬头留空 = 自动识别第一行公司名。Excel 另存为「原名-已处理」；"
-                                   "有章按原位替换，无章用左侧章径/边距盖在内容右下。",
+        hint = tk.Label(body, text="原抬头留空 = 自动识别第一行公司名。新抬头可多行，直接回车换行。"
+                                   "Excel 另存为「原名-已处理」；有章按原位替换，无章盖在内容右下。",
                         bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
                         wraplength=560)
         hint.pack(anchor="w", pady=(8, 0))
         body.bind("<Configure>", lambda e: hint.configure(wraplength=max(220, e.width - 32)))
 
         self.old_title_var.trace_add("write", lambda *a: self.refresh_preview())
-        self.new_title_var.trace_add("write", lambda *a: self.refresh_preview())
+        self.new_title_text.bind("<KeyRelease>", lambda e: self.refresh_preview())
+        self.new_title_text.bind("<<Paste>>", lambda e: self.root.after(30, self.refresh_preview))
+
+    def _new_title(self):
+        return self.new_title_text.get("1.0", "end-1c").strip()
 
     # ---------- 印章 ----------
     def pick_stamp_pdf(self):
@@ -734,7 +740,7 @@ class App:
             im, caption = xl.render_preview(
                 path, logo=self.logo_image, stamp=self.stamp_base,
                 size_mm=size, margin_mm=margin, opacity=self.opacity.get(),
-                new_title=self.new_title_var.get(), old_title=self.old_title_var.get(),
+                new_title=self._new_title(), old_title=self.old_title_var.get(),
                 sheet_rule=self.pages_var.get())
         except Exception as e:
             self.preview.configure(image="", text="预览失败：%s" % e)
@@ -756,7 +762,7 @@ class App:
         if has_pdf and self.stamp_base is None:
             messagebox.showwarning(APP_NAME, "PDF 需要盖章，先选择印章。")
             return False
-        if has_excel and not (self.new_title_var.get().strip() or self.logo_image is not None
+        if has_excel and not (self._new_title() or self.logo_image is not None
                               or self.stamp_base is not None):
             messagebox.showwarning(APP_NAME, "Excel 至少要设置一项：新抬头、新 LOGO 或印章。")
             return False
@@ -827,7 +833,7 @@ class App:
                       suffix=self.suffix_var.get().strip(),
                       data=data,
                       logo=self.logo_image,
-                      new_title=self.new_title_var.get().strip(),
+                      new_title=self._new_title(),
                       old_title=self.old_title_var.get().strip(),
                       opacity=round(self.opacity.get(), 2))
 
@@ -946,7 +952,8 @@ class App:
             self.opacity.set(float(s.get("opacity", 0.95)))
             self.opacity_lbl.configure(text="%d%%" % round(self.opacity.get() * 100))
             self.old_title_var.set(s.get("old_title", ""))
-            self.new_title_var.set(s.get("new_title", ""))
+            self.new_title_text.delete("1.0", "end")
+            self.new_title_text.insert("1.0", s.get("new_title", ""))
             self._load_logo_file(s.get("logo_path", ""))
         except Exception:
             pass
@@ -960,7 +967,7 @@ class App:
                                cy=self.cy_var.get(), suffix=self.suffix_var.get(),
                                opacity=round(self.opacity.get(), 2),
                                old_title=self.old_title_var.get(),
-                               new_title=self.new_title_var.get(),
+                               new_title=self._new_title(),
                                logo_path=self.logo_path), f, ensure_ascii=False, indent=2)
         except Exception:
             pass
