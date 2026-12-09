@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PDF 逐页盖章工具：从 PDF/图片取章，批量叠加到 PDF 每页。"""
+"""PDF / Excel 盖章工具：PDF 逐页盖电子章；Excel 替换抬头、LOGO、印章。"""
 
 import io
 import json
@@ -17,7 +17,9 @@ import numpy as np
 import pymupdf as fitz
 from PIL import Image, ImageTk
 
-APP_NAME = "PDF 逐页盖章"
+import excel_stamp as xl
+
+APP_NAME = "PDF / Excel 盖章"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PDFStampTool")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 
@@ -37,6 +39,10 @@ FONT = "Microsoft YaHei UI"
 
 def mm2pt(v):
     return v / 25.4 * 72.0
+
+
+def is_excel(path):
+    return path.lower().endswith(xl.EXCEL_EXT)
 
 
 POSITIONS = ["右下", "中下", "左下", "右上", "左上", "自定义"]
@@ -201,6 +207,8 @@ class App:
         self.stamp_base = None   # PIL RGBA, 满墨
         self.stamp_path = ""
         self.stamp_thumb = None
+        self.logo_image = None   # PIL RGBA，Excel 用
+        self.logo_path = ""
         self.preview_photo = None
         self.queue = queue.Queue()
         self.worker = None
@@ -270,7 +278,7 @@ class App:
         header = tk.Frame(self.root, bg=BG)
         header.pack(fill="x", padx=28, pady=(20, 12))
         tk.Label(header, text=APP_NAME, bg=BG, fg=TEXT, font=(FONT, 17, "bold")).pack(side="left")
-        tk.Label(header, text="批量、逐页、保留原文字层", bg=BG, fg=MUTED,
+        tk.Label(header, text="PDF 逐页盖章 · Excel 换抬头/LOGO/印章", bg=BG, fg=MUTED,
                  font=(FONT, 9)).pack(side="left", padx=(12, 0), pady=(5, 0))
 
         main = tk.Frame(self.root, bg=BG)
@@ -372,7 +380,7 @@ class App:
                  highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
             row=4, column=1, sticky="ew", padx=(14, 0), pady=5, ipady=4)
 
-        label("页码", 5)
+        label("页码 / 工作表", 5)
         self.pages_var = tk.StringVar(value="全部")
         tk.Entry(grid, textvariable=self.pages_var, bg=CARD, fg=TEXT, relief="flat",
                  highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
@@ -401,11 +409,11 @@ class App:
         return cx, cy
 
     def _build_files_card(self, parent):
-        body = self.card(parent, "待盖章文件")
+        body = self.card(parent, "待处理文件")
         row = tk.Frame(body, bg=CARD)
         row.pack(fill="x")
-        self.button(row, "+ 添加 PDF", self.add_files, "ghost").pack(side="left")
-        self.button(row, "+ 添加文件夹", self.add_folder, "ghost").pack(side="left", padx=(8, 0))
+        self.button(row, "+ 添加文件", self.add_files, "ghost").pack(side="left")
+        self.button(row, "+ 文件夹", self.add_folder, "ghost").pack(side="left", padx=(8, 0))
         self.button(row, "清空", self.clear_files, "ghost").pack(side="right")
         self.button(row, "移除选中", self.remove_selected, "ghost").pack(side="right", padx=(0, 6))
         self.count_lbl = tk.Label(body, text="0 个文件", bg=CARD, fg=MUTED, font=(FONT, 8))
@@ -422,7 +430,7 @@ class App:
         self.status.pack(side="left")
         self.btn_open = self.button(line, "打开输出目录", self.open_out_dir, "ghost")
         self.btn_open.pack(side="right", padx=(8, 0))
-        self.btn_run = self.button(line, "开始盖章", self.start, "primary")
+        self.btn_run = self.button(line, "开始处理", self.start, "primary")
         self.btn_run.pack(side="right")
 
         list_wrap = tk.Frame(parent, bg=BG)
@@ -434,7 +442,7 @@ class App:
         self.tree = ttk.Treeview(tbl, columns=("name", "pages", "status"), show="headings",
                                  height=3, selectmode="browse")
         self.tree.heading("name", text="文件")
-        self.tree.heading("pages", text="页数")
+        self.tree.heading("pages", text="页 / 表")
         self.tree.heading("status", text="状态")
         self.tree.column("name", anchor="w", width=520)
         self.tree.column("pages", anchor="center", width=70, stretch=False)
@@ -444,6 +452,8 @@ class App:
         self.tree.pack(side="left", fill="x", expand=True)
         sb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.refresh_preview())
+
+        self._build_excel_card(parent)
 
         prev_wrap = tk.Frame(parent, bg=BG)
         prev_wrap.pack(side="top", fill="both", expand=True)
@@ -458,6 +468,42 @@ class App:
         self.preview = tk.Label(box, bg="#eef2f7", text="选择文件后在这里预览盖章效果",
                                 fg=MUTED, font=(FONT, 10))
         self.preview.pack(fill="both", expand=True, padx=12, pady=12)
+
+    def _build_excel_card(self, parent):
+        body = self.card(parent, "Excel 替换：抬头 / LOGO / 印章（PDF 文件忽略）")
+        grid = tk.Frame(body, bg=CARD)
+        grid.pack(fill="x")
+        grid.grid_columnconfigure(1, weight=1)
+        grid.grid_columnconfigure(3, weight=1)
+
+        tk.Label(grid, text="原抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=0, sticky="w")
+        self.old_title_var = tk.StringVar(value="")
+        tk.Entry(grid, textvariable=self.old_title_var, bg=CARD, fg=TEXT, relief="flat",
+                 highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
+            row=0, column=1, sticky="ew", padx=(8, 14), ipady=4)
+        tk.Label(grid, text="新抬头", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=2, sticky="w")
+        self.new_title_var = tk.StringVar(value="")
+        tk.Entry(grid, textvariable=self.new_title_var, bg=CARD, fg=TEXT, relief="flat",
+                 highlightbackground=BORDER, highlightthickness=1, font=(FONT, 9)).grid(
+            row=0, column=3, sticky="ew", padx=(8, 0), ipady=4)
+
+        row = tk.Frame(body, bg=CARD)
+        row.pack(fill="x", pady=(10, 0))
+        self.button(row, "选择新 LOGO", self.pick_logo, "ghost").pack(side="left")
+        self.logo_lbl = tk.Label(row, text="未选择（不替换 LOGO）", bg=CARD, fg=MUTED,
+                                 font=(FONT, 8), anchor="w")
+        self.logo_lbl.pack(side="left", padx=(10, 0))
+        self.button(row, "清除", self.clear_logo, "ghost").pack(side="right")
+
+        hint = tk.Label(body, text="原抬头留空 = 自动识别第一行公司名。Excel 另存为「原名-已处理」；"
+                                   "有章按原位替换，无章用左侧章径/边距盖在内容右下。",
+                        bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
+                        wraplength=560)
+        hint.pack(anchor="w", pady=(8, 0))
+        body.bind("<Configure>", lambda e: hint.configure(wraplength=max(220, e.width - 32)))
+
+        self.old_title_var.trace_add("write", lambda *a: self.refresh_preview())
+        self.new_title_var.trace_add("write", lambda *a: self.refresh_preview())
 
     # ---------- 印章 ----------
     def pick_stamp_pdf(self):
@@ -488,6 +534,44 @@ class App:
             return
         self._set_stamp(im, path, "图片")
 
+    def pick_logo(self):
+        path = filedialog.askopenfilename(
+            title="选择新的 LOGO 图片",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.webp"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            im = Image.open(path)
+            im.load()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, "图片打不开：\n%s" % e)
+            return
+        self.logo_image = im.convert("RGBA")
+        self.logo_path = path
+        self.logo_lbl.configure(
+            text="%s · %d×%d px" % (os.path.basename(path), im.width, im.height), fg=TEXT)
+        self.refresh_preview()
+
+    def clear_logo(self):
+        self.logo_image = None
+        self.logo_path = ""
+        self.logo_lbl.configure(text="未选择（不替换 LOGO）", fg=MUTED)
+        self.refresh_preview()
+
+    def _load_logo_file(self, path):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            im = Image.open(path)
+            im.load()
+        except Exception:
+            return False
+        self.logo_image = im.convert("RGBA")
+        self.logo_path = path
+        self.logo_lbl.configure(
+            text="%s · %d×%d px" % (os.path.basename(path), im.width, im.height), fg=TEXT)
+        return True
+
     def _set_stamp(self, im, path, how):
         base = to_rgba(im, opacity=1.0)
         base = crop_alpha(base)
@@ -512,15 +596,18 @@ class App:
 
     # ---------- 文件 ----------
     def add_files(self):
-        paths = filedialog.askopenfilenames(title="选择 PDF（可多选）", filetypes=[("PDF", "*.pdf")])
+        paths = filedialog.askopenfilenames(
+            title="选择 PDF / Excel（可多选）",
+            filetypes=[("PDF / Excel", "*.pdf *.xlsx *.xlsm"),
+                       ("PDF", "*.pdf"), ("Excel", "*.xlsx *.xlsm"), ("所有文件", "*.*")])
         self._add_paths(paths)
 
     def add_folder(self):
-        folder = filedialog.askdirectory(title="选择文件夹（含 PDF）")
+        folder = filedialog.askdirectory(title="选择文件夹（含 PDF / Excel）")
         if not folder:
             return
         paths = [os.path.join(folder, f) for f in sorted(os.listdir(folder))
-                 if f.lower().endswith(".pdf")]
+                 if f.lower().endswith((".pdf",) + xl.EXCEL_EXT) and not f.startswith("~$")]
         self._add_paths(paths)
 
     def _add_paths(self, paths):
@@ -528,12 +615,17 @@ class App:
         added = 0
         for p in paths:
             p = os.path.abspath(p)
-            if p in have or self.stamp_path == p:
+            if p in have or self.stamp_path == p or os.path.basename(p).startswith("~$"):
                 continue
             try:
-                doc = fitz.open(p)
-                n = doc.page_count
-                doc.close()
+                if is_excel(p):
+                    n = xl.sheet_count(p)
+                    if n <= 0:
+                        continue
+                else:
+                    doc = fitz.open(p)
+                    n = doc.page_count
+                    doc.close()
             except Exception:
                 continue
             self.files.append((p, n, "待处理"))
@@ -558,10 +650,15 @@ class App:
         self.refresh_preview()
 
     def _render_tree(self):
+        current = self._current_file()
         self.tree.delete(*self.tree.get_children())
         for i, (p, n, st) in enumerate(self.files):
             tag = OK if st.startswith("完成") else (ERR if st.startswith("失败") else TEXT)
-            self.tree.insert("", "end", values=(os.path.basename(p), n, st), tags=(str(i), tag))
+            count = ("%d 表" % n) if is_excel(p) else ("%d 页" % n)
+            iid = self.tree.insert("", "end", values=(os.path.basename(p), count, st),
+                                   tags=(str(i), tag))
+            if p == current:
+                self.tree.selection_set(iid)
         self.tree.tag_configure(OK, foreground=OK)
         self.tree.tag_configure(ERR, foreground=ERR)
         self.count_lbl.configure(text="%d 个文件" % len(self.files))
@@ -578,6 +675,9 @@ class App:
         if not path:
             self.preview.configure(image="", text="选择文件后在这里预览盖章效果")
             self.preview_hint.configure(text="")
+            return
+        if is_excel(path):
+            self._preview_excel(path)
             return
         if self.stamp_base is None:
             self.preview.configure(image="", text="先选择印章（从 PDF 提取或选图片）")
@@ -624,24 +724,53 @@ class App:
         self.preview.configure(image=self.preview_photo, text="")
         self.preview_hint.configure(text="第 %d 页 / 共 %d 页" % (pno + 1, total))
 
-    # ---------- 执行 ----------
-    def _validate(self):
-        if not self.files:
-            messagebox.showwarning(APP_NAME, "先添加要盖章的 PDF。")
-            return False
-        if self.stamp_base is None:
-            messagebox.showwarning(APP_NAME, "先选择印章。")
-            return False
+    def _preview_excel(self, path):
         try:
             size = float(self.size_var.get())
             margin = float(self.margin_var.get())
-            if not (10 <= size <= 100) or not (0 <= margin <= 60):
-                raise ValueError
-            cx_mm, cy_mm = self._custom_mm()
-        except ValueError as e:
-            messagebox.showwarning(APP_NAME, str(e) if str(e) else "章径或边距数值不对。")
+        except ValueError:
+            return
+        try:
+            im, caption = xl.render_preview(
+                path, logo=self.logo_image, stamp=self.stamp_base,
+                size_mm=size, margin_mm=margin, opacity=self.opacity.get(),
+                new_title=self.new_title_var.get(), old_title=self.old_title_var.get(),
+                sheet_rule=self.pages_var.get())
+        except Exception as e:
+            self.preview.configure(image="", text="预览失败：%s" % e)
+            self.preview_hint.configure(text="")
+            return
+        thumb = im.copy()
+        thumb.thumbnail((470, 430), Image.LANCZOS)
+        self.preview_photo = ImageTk.PhotoImage(thumb)
+        self.preview.configure(image=self.preview_photo, text="")
+        self.preview_hint.configure(text=caption)
+
+    # ---------- 执行 ----------
+    def _validate(self):
+        if not self.files:
+            messagebox.showwarning(APP_NAME, "先添加要处理的 PDF / Excel。")
             return False
-        if not self.suffix_var.get().strip():
+        has_pdf = any(not is_excel(p) for p, _, _ in self.files)
+        has_excel = any(is_excel(p) for p, _, _ in self.files)
+        if has_pdf and self.stamp_base is None:
+            messagebox.showwarning(APP_NAME, "PDF 需要盖章，先选择印章。")
+            return False
+        if has_excel and not (self.new_title_var.get().strip() or self.logo_image is not None
+                              or self.stamp_base is not None):
+            messagebox.showwarning(APP_NAME, "Excel 至少要设置一项：新抬头、新 LOGO 或印章。")
+            return False
+        if self.stamp_base is not None:
+            try:
+                size = float(self.size_var.get())
+                margin = float(self.margin_var.get())
+                if not (10 <= size <= 100) or not (0 <= margin <= 60):
+                    raise ValueError("章径或边距数值不对。")
+                self._custom_mm()
+            except ValueError as e:
+                messagebox.showwarning(APP_NAME, str(e) if str(e) else "章径或边距数值不对。")
+                return False
+        if has_pdf and not self.suffix_var.get().strip():
             messagebox.showwarning(APP_NAME, "输出后缀不能为空，否则会覆盖原文件。")
             return False
         return True
@@ -651,38 +780,60 @@ class App:
             return
         self._save_settings()
         jobs = []
+        total_units = 0
         try:
-            for p, n, st in self.files:
-                jobs.append((p, parse_pages(self.pages_var.get(), n)))
+            for p, n, _ in self.files:
+                if is_excel(p):
+                    rule = self.pages_var.get()
+                    units = len(xl.parse_sheet_rule(rule, n))
+                    jobs.append((p, "excel", rule, units))
+                else:
+                    pages = parse_pages(self.pages_var.get(), n)
+                    jobs.append((p, "pdf", pages, len(pages)))
+                total_units += jobs[-1][3]
         except ValueError as e:
             messagebox.showerror(APP_NAME, str(e))
             return
 
-        self.btn_run.configure(state="disabled", text="正在盖章…")
+        self.btn_run.configure(state="disabled", text="正在处理…")
         self.progress.configure(value=0)
         self.status.configure(text="准备中…", fg=MUTED)
         for i, (p, _, _) in enumerate(self.files):
             self._set_status(i, "处理中…")
         self._render_tree()
 
-        ink = self.stamp_base
-        alpha = ink.getchannel("A").point(lambda v: int(v * self.opacity.get()))
-        ink = ink.copy()
-        ink.putalpha(alpha)
-        buf = io.BytesIO()
-        ink.save(buf, "PNG")
-        data = buf.getvalue()
+        data = None
+        if self.stamp_base is not None:
+            ink = self.stamp_base.copy()
+            alpha = ink.getchannel("A").point(lambda v: int(v * self.opacity.get()))
+            ink.putalpha(alpha)
+            buf = io.BytesIO()
+            ink.save(buf, "PNG")
+            data = buf.getvalue()
 
-        params = dict(size=mm2pt(float(self.size_var.get())),
-                      margin=mm2pt(float(self.margin_var.get())),
+        try:
+            size_mm, margin_mm = float(self.size_var.get()), float(self.margin_var.get())
+            cx_mm, cy_mm = float(self.cx_var.get()), float(self.cy_var.get())
+        except ValueError:
+            size_mm, margin_mm, cx_mm, cy_mm = 40.0, 8.0, 0.0, 0.0
+
+        params = dict(size=mm2pt(size_mm),
+                      margin=mm2pt(margin_mm),
+                      size_mm=size_mm,
+                      margin_mm=margin_mm,
                       corner=self.corner_var.get(),
-                      cx=mm2pt(float(self.cx_var.get())),
-                      cy=mm2pt(float(self.cy_var.get())),
+                      cx=mm2pt(cx_mm),
+                      cy=mm2pt(cy_mm),
                       suffix=self.suffix_var.get().strip(),
-                      data=data)
+                      data=data,
+                      logo=self.logo_image,
+                      new_title=self.new_title_var.get().strip(),
+                      old_title=self.old_title_var.get().strip(),
+                      opacity=round(self.opacity.get(), 2))
 
-        self.total_pages = sum(len(pg) for _, pg in jobs)
+        self.total_pages = total_units
         self.done_pages = 0
+        self._last_detail = ""
         t = threading.Thread(target=self._work, args=(jobs, params), daemon=True)
         t.start()
 
@@ -691,13 +842,26 @@ class App:
         self.files[idx] = (p, n, text)
 
     def _work(self, jobs, params):
-        for i, (src, pages) in enumerate(jobs):
+        for i, (src, kind, payload, units) in enumerate(jobs):
             try:
-                out = self._output_path(src, params["suffix"])
+                out = self._output_path(src, params["suffix"] if kind == "pdf" else "-已处理")
+                if kind == "excel":
+                    summary, warnings = xl.process(
+                        src, out, new_title=params["new_title"], old_title=params["old_title"],
+                        logo=params["logo"], stamp=self.stamp_base,
+                        stamp_size_mm=params["size_mm"], margin_mm=params["margin_mm"],
+                        opacity=params["opacity"], sheet_rule=payload)
+                    self.queue.put(("tick", units))
+                    detail = xl.summary_text(summary)
+                    if warnings:
+                        detail += "；" + "；".join(warnings)
+                    self.queue.put(("ok", i, out, detail))
+                    continue
+
                 doc = fitz.open(src)
                 size, margin = params["size"], params["margin"]
                 corner = params["corner"]
-                for pno in pages:
+                for pno in payload:
                     page = doc[pno - 1]
                     r = page.rect
                     w = size
@@ -711,18 +875,18 @@ class App:
                 doc.save(tmp, garbage=3, deflate=True)
                 doc.close()
                 os.replace(tmp, out)
-                self.queue.put(("ok", i, out))
+                self.queue.put(("ok", i, out, ""))
             except Exception as e:
                 self.queue.put(("err", i, str(e)))
         self.queue.put(("done",))
 
     def _output_path(self, src, suffix):
         folder = os.path.dirname(src)
-        stem = os.path.splitext(os.path.basename(src))[0]
-        cand = os.path.join(folder, stem + suffix + ".pdf")
+        stem, ext = os.path.splitext(os.path.basename(src))
+        cand = os.path.join(folder, stem + suffix + ext)
         k = 2
         while os.path.exists(cand) and os.path.abspath(cand) != os.path.abspath(src):
-            cand = os.path.join(folder, "%s%s (%d).pdf" % (stem, suffix, k))
+            cand = os.path.join(folder, "%s%s (%d)%s" % (stem, suffix, k, ext))
             k += 1
         return cand
 
@@ -735,19 +899,24 @@ class App:
                     self.done_pages += msg[1]
                     pct = self.done_pages / max(1, self.total_pages) * 100
                     self.progress.configure(value=pct)
-                    self.status.configure(text="正在盖章  %d / %d 页" % (self.done_pages, self.total_pages))
+                    self.status.configure(text="正在处理  %d / %d" % (self.done_pages, self.total_pages))
                 elif kind == "ok":
                     self._set_status(msg[1], "完成")
                     self.last_out_dir = os.path.dirname(msg[2])
+                    if len(msg) > 3 and msg[3]:
+                        self._last_detail = msg[3]
                     self._render_tree()
                 elif kind == "err":
                     self._set_status(msg[1], "失败")
                     self.status.configure(text="有文件处理失败：%s" % msg[2], fg=ERR)
                     self._render_tree()
                 elif kind == "done":
-                    self.btn_run.configure(state="normal", text="开始盖章")
+                    self.btn_run.configure(state="normal", text="开始处理")
                     if str(self.status.cget("fg")) != ERR:
-                        self.status.configure(text="完成，文件已保存到原目录", fg=OK)
+                        text = "完成，已保存到原目录"
+                        if getattr(self, "_last_detail", ""):
+                            text = "完成 · %s，已保存到原目录" % self._last_detail
+                        self.status.configure(text=text, fg=OK)
                     self.progress.configure(value=100)
         except queue.Empty:
             pass
@@ -758,7 +927,10 @@ class App:
         if not folder and self.files:
             folder = os.path.dirname(self.files[0][0])
         if folder and os.path.isdir(folder):
-            os.startfile(folder)
+            if hasattr(os, "startfile"):
+                os.startfile(folder)
+            else:
+                subprocess.Popen(["open", folder])
 
     # ---------- 配置 ----------
     def _load_settings(self):
@@ -773,6 +945,9 @@ class App:
             self.suffix_var.set(s.get("suffix", "-已盖章"))
             self.opacity.set(float(s.get("opacity", 0.95)))
             self.opacity_lbl.configure(text="%d%%" % round(self.opacity.get() * 100))
+            self.old_title_var.set(s.get("old_title", ""))
+            self.new_title_var.set(s.get("new_title", ""))
+            self._load_logo_file(s.get("logo_path", ""))
         except Exception:
             pass
 
@@ -783,7 +958,10 @@ class App:
                 json.dump(dict(size=self.size_var.get(), margin=self.margin_var.get(),
                                corner=self.corner_var.get(), cx=self.cx_var.get(),
                                cy=self.cy_var.get(), suffix=self.suffix_var.get(),
-                               opacity=round(self.opacity.get(), 2)), f, ensure_ascii=False, indent=2)
+                               opacity=round(self.opacity.get(), 2),
+                               old_title=self.old_title_var.get(),
+                               new_title=self.new_title_var.get(),
+                               logo_path=self.logo_path), f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
