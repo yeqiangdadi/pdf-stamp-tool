@@ -216,8 +216,8 @@ class App:
 
         root.title(APP_NAME)
         root.configure(bg=BG)
-        root.geometry("1200x820")
-        root.minsize(1100, 780)
+        root.geometry("1320x900")
+        root.minsize(1180, 820)
         self._center()
         self._style()
         self._build()
@@ -465,11 +465,11 @@ class App:
 
         box = tk.Frame(prev_wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         box.pack(fill="both", expand=True)
-        self.preview = tk.Label(box, bg="#eef2f7", text="选择文件后在这里预览盖章效果",
-                                fg=MUTED, font=(FONT, 10))
-        self.preview.pack(fill="both", expand=True, padx=12, pady=12)
-        self.preview.bind("<Configure>", lambda e: self._show_preview_thumb())
+        self.preview = tk.Canvas(box, bg="#eef2f7", highlightthickness=0, bd=0)
+        self.preview.pack(fill="both", expand=True, padx=8, pady=8)
+        self.preview.bind("<Configure>", lambda e: self._on_preview_resize())
         self.preview.bind("<Button-1>", self._zoom_preview)
+        self._set_preview_placeholder("选择文件后在这里预览盖章效果")
 
     def _build_excel_card(self, parent):
         body = self.card(parent, "Excel 替换：抬头 / LOGO / 印章（PDF 文件忽略）")
@@ -611,6 +611,17 @@ class App:
         self.thumb.configure(image=self.stamp_thumb, text="")
         self.refresh_preview()
 
+    def _load_stamp_file(self, path):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            im = Image.open(path)
+            im.load()
+        except Exception:
+            return False
+        self._set_stamp(im, path, "图片")
+        return True
+
     def _on_opacity(self):
         self.opacity_lbl.configure(text="%d%%" % round(self.opacity.get() * 100))
         self.refresh_preview()
@@ -694,8 +705,7 @@ class App:
     def refresh_preview(self):
         path = self._current_file()
         if not path:
-            self._preview_src = None
-            self.preview.configure(image="", text="选择文件后在这里预览盖章效果")
+            self._set_preview_placeholder("选择文件后在这里预览盖章效果")
             self.preview_hint.configure(text="")
             return
         if is_excel(path):
@@ -703,8 +713,7 @@ class App:
             return
         self._preview_src = None
         if self.stamp_base is None:
-            self._preview_src = None
-            self.preview.configure(image="", text="先选择印章（从 PDF 提取或选图片）")
+            self._set_preview_placeholder("先选择印章（从 PDF 提取或选图片）")
             self.preview_hint.configure(text="")
             return
         try:
@@ -713,14 +722,13 @@ class App:
             pages = parse_pages(self.pages_var.get(), total)
             pno = pages[0] - 1
             page = doc[pno]
-            box_w = 470.0
-            zoom = min(1.6, box_w / page.rect.width)
+            box_w = 1400.0
+            zoom = min(2.2, box_w / page.rect.width)
             pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
             bg_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             doc.close()
         except Exception as e:
-            self._preview_src = None
-            self.preview.configure(image="", text="预览失败：%s" % e)
+            self._set_preview_placeholder("预览失败：%s" % e)
             return
 
         try:
@@ -762,8 +770,7 @@ class App:
                 new_title=self._new_title(), old_title=self.old_title_var.get(),
                 sheet_rule=self.pages_var.get())
         except Exception as e:
-            self._preview_src = None
-            self.preview.configure(image="", text="预览失败：%s" % e)
+            self._set_preview_placeholder("预览失败：%s" % e)
             self.preview_hint.configure(text="")
             return
         self._preview_src = im
@@ -771,18 +778,44 @@ class App:
         self._show_preview_thumb()
         self.preview_hint.configure(text=caption + " · 点图放大")
 
+    def _set_preview_placeholder(self, msg):
+        self._preview_src = None
+        self._preview_ph = msg
+        self._draw_preview_placeholder()
+
+    def _draw_preview_placeholder(self):
+        cv = self.preview
+        cv.delete("all")
+        cv.configure(cursor="")
+        msg = getattr(self, "_preview_ph", "")
+        if not msg:
+            return
+        w = max(cv.winfo_width(), 120)
+        h = max(cv.winfo_height(), 80)
+        cv.create_text(w // 2, h // 2, text=msg, fill=MUTED, font=(FONT, 10),
+                       width=max(160, w - 48))
+
+    def _on_preview_resize(self):
+        if getattr(self, "_preview_src", None) is not None:
+            self._show_preview_thumb()
+        else:
+            self._draw_preview_placeholder()
+
     def _show_preview_thumb(self):
         src = getattr(self, "_preview_src", None)
         if src is None:
             return
-        w = self.preview.winfo_width()
-        h = self.preview.winfo_height()
-        if w < 240 or h < 180:
-            w, h = 900, 640
+        cv = self.preview
+        w = cv.winfo_width()
+        h = cv.winfo_height()
+        if w < 60 or h < 60:
+            return
         thumb = src.copy()
-        thumb.thumbnail((max(320, w - 26), max(240, h - 26)), Image.LANCZOS)
+        thumb.thumbnail((max(40, w - 8), max(40, h - 8)), Image.LANCZOS)
         self.preview_photo = ImageTk.PhotoImage(thumb)
-        self.preview.configure(image=self.preview_photo, text="", cursor="hand2")
+        cv.delete("all")
+        cv.create_image(w // 2, h // 2, image=self.preview_photo, anchor="center")
+        cv.configure(cursor="hand2")
 
     def _zoom_preview(self, _event=None):
         src = getattr(self, "_preview_src", None)
@@ -1012,6 +1045,7 @@ class App:
             self.old_title_var.set(s.get("old_title", ""))
             self.new_title_text.delete("1.0", "end")
             self.new_title_text.insert("1.0", s.get("new_title", ""))
+            self._load_stamp_file(s.get("stamp_path", ""))
             self._load_logo_file(s.get("logo_path", ""))
         except Exception:
             pass
@@ -1026,6 +1060,8 @@ class App:
                                opacity=round(self.opacity.get(), 2),
                                old_title=self.old_title_var.get(),
                                new_title=self._new_title(),
+                               stamp_path=self.stamp_path if self.stamp_path.lower().endswith(
+                                   (".png", ".jpg", ".jpeg", ".bmp", ".webp")) else "",
                                logo_path=self.logo_path), f, ensure_ascii=False, indent=2)
         except Exception:
             pass
