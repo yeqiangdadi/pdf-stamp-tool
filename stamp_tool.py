@@ -468,6 +468,8 @@ class App:
         self.preview = tk.Label(box, bg="#eef2f7", text="选择文件后在这里预览盖章效果",
                                 fg=MUTED, font=(FONT, 10))
         self.preview.pack(fill="both", expand=True, padx=12, pady=12)
+        self.preview.bind("<Configure>", lambda e: self._show_preview_thumb())
+        self.preview.bind("<Button-1>", self._zoom_preview)
 
     def _build_excel_card(self, parent):
         body = self.card(parent, "Excel 替换：抬头 / LOGO / 印章（PDF 文件忽略）")
@@ -505,8 +507,21 @@ class App:
         body.bind("<Configure>", lambda e: hint.configure(wraplength=max(220, e.width - 32)))
 
         self.old_title_var.trace_add("write", lambda *a: self.refresh_preview())
-        self.new_title_text.bind("<KeyRelease>", lambda e: self.refresh_preview())
-        self.new_title_text.bind("<<Paste>>", lambda e: self.root.after(30, self.refresh_preview))
+        self.new_title_text.bind("<KeyRelease>", lambda e: self._preview_soon())
+        self.new_title_text.bind("<<Paste>>", lambda e: self._preview_soon())
+
+    def _preview_soon(self):
+        job = getattr(self, "_preview_job", None)
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._preview_job = self.root.after(260, self._preview_now)
+
+    def _preview_now(self):
+        self._preview_job = None
+        self.refresh_preview()
 
     def _new_title(self):
         return self.new_title_text.get("1.0", "end-1c").strip()
@@ -679,13 +694,16 @@ class App:
     def refresh_preview(self):
         path = self._current_file()
         if not path:
+            self._preview_src = None
             self.preview.configure(image="", text="选择文件后在这里预览盖章效果")
             self.preview_hint.configure(text="")
             return
         if is_excel(path):
             self._preview_excel(path)
             return
+        self._preview_src = None
         if self.stamp_base is None:
+            self._preview_src = None
             self.preview.configure(image="", text="先选择印章（从 PDF 提取或选图片）")
             self.preview_hint.configure(text="")
             return
@@ -701,6 +719,7 @@ class App:
             bg_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             doc.close()
         except Exception as e:
+            self._preview_src = None
             self.preview.configure(image="", text="预览失败：%s" % e)
             return
 
@@ -725,10 +744,10 @@ class App:
         canvas = bg_img.convert("RGBA")
         canvas.alpha_composite(ink, (x, y))
 
-        canvas.thumbnail((470, 430), Image.LANCZOS)
-        self.preview_photo = ImageTk.PhotoImage(canvas.convert("RGB"))
-        self.preview.configure(image=self.preview_photo, text="")
-        self.preview_hint.configure(text="第 %d 页 / 共 %d 页" % (pno + 1, total))
+        self._preview_src = canvas.convert("RGB")
+        self._preview_caption = "第 %d 页 / 共 %d 页" % (pno + 1, total)
+        self._show_preview_thumb()
+        self.preview_hint.configure(text=self._preview_caption)
 
     def _preview_excel(self, path):
         try:
@@ -743,14 +762,53 @@ class App:
                 new_title=self._new_title(), old_title=self.old_title_var.get(),
                 sheet_rule=self.pages_var.get())
         except Exception as e:
+            self._preview_src = None
             self.preview.configure(image="", text="预览失败：%s" % e)
             self.preview_hint.configure(text="")
             return
-        thumb = im.copy()
-        thumb.thumbnail((470, 430), Image.LANCZOS)
+        self._preview_src = im
+        self._preview_caption = caption
+        self._show_preview_thumb()
+        self.preview_hint.configure(text=caption + " · 点图放大")
+
+    def _show_preview_thumb(self):
+        src = getattr(self, "_preview_src", None)
+        if src is None:
+            return
+        w = self.preview.winfo_width()
+        h = self.preview.winfo_height()
+        if w < 240 or h < 180:
+            w, h = 900, 640
+        thumb = src.copy()
+        thumb.thumbnail((max(320, w - 26), max(240, h - 26)), Image.LANCZOS)
         self.preview_photo = ImageTk.PhotoImage(thumb)
-        self.preview.configure(image=self.preview_photo, text="")
-        self.preview_hint.configure(text=caption)
+        self.preview.configure(image=self.preview_photo, text="", cursor="hand2")
+
+    def _zoom_preview(self, _event=None):
+        src = getattr(self, "_preview_src", None)
+        if src is None:
+            return
+        top = tk.Toplevel(self.root)
+        top.title("预览放大 · " + (getattr(self, "_preview_caption", "") or ""))
+        sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
+        vw = min(src.width, sw - 60)
+        vh = min(src.height, sh - 120)
+        cv = tk.Canvas(top, width=vw, height=vh, bg="#e6ebf2",
+                       highlightthickness=0)
+        vb = tk.Scrollbar(top, orient="vertical", command=cv.yview)
+        hb = tk.Scrollbar(top, orient="horizontal", command=cv.xview)
+        cv.configure(yscrollcommand=vb.set, xscrollcommand=hb.set)
+        cv.grid(row=0, column=0, sticky="nsew")
+        vb.grid(row=0, column=1, sticky="ns")
+        hb.grid(row=1, column=0, sticky="ew")
+        top.grid_rowconfigure(0, weight=1)
+        top.grid_columnconfigure(0, weight=1)
+        photo = ImageTk.PhotoImage(src)
+        cv.create_image(0, 0, anchor="nw", image=photo)
+        cv.configure(scrollregion=(0, 0, src.width, src.height))
+        cv.image = photo
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.lift()
 
     # ---------- 执行 ----------
     def _validate(self):

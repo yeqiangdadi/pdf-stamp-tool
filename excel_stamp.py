@@ -34,6 +34,11 @@ CT_DRAWING = "application/vnd.openxmlformats-officedocument.drawing+xml"
 COMPANY_RE = re.compile(r"(公司|集团|有限|厂|Co\.|Ltd|Inc|LLC|GmbH|Corp|LIMIT|LIMT)", re.I)
 EXCEL_EXT = (".xlsx", ".xlsm")
 
+_THEME_RGB = {0: "FFFFFF", 1: "000000", 2: "E7E6E6", 3: "44546A", 4: "4472C4",
+              5: "ED7D31", 6: "A5A5A5", 7: "FFC000", 8: "5B9BD5", 9: "70AD47"}
+_DATE_FMT_IDS = set(range(14, 23)) | {45, 46, 47}
+
+
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -376,6 +381,7 @@ def _sheet_pics(pkg, sheet_part, geom):
                 "x": g[0], "y": g[1], "w": g[2], "h": g[3],
                 "red": _red_ratio(data) if data else 0.0,
                 "name": _pic_name(pic_el),
+                "data": data if data and len(data) <= 1500000 else None,
             })
     return pics
 
@@ -479,8 +485,93 @@ def _merge_bbox(merges, ref):
     return col, row, col, row
 
 
+def _style_table(pkg):
+    """cellXfs 索引 -> 填充色 / 水平对齐 / 加粗 / 数字格式。"""
+    if not pkg.exists("xl/styles.xml"):
+        return []
+    try:
+        root = ET.fromstring(pkg.files["xl/styles.xml"])
+    except ET.ParseError:
+        return []
+    numfmts = {}
+    nf = _find(root, "numFmts")
+    for f in (nf if nf is not None else []):
+        numfmts[_int(f.get("numFmtId"), 0)] = f.get("formatCode") or ""
+    fills = []
+    fl = _find(root, "fills")
+    for f in (fl if fl is not None else []):
+        pf = _find(f, "patternFill")
+        rgb = None
+        if pf is not None and (pf.get("patternType") or "") == "solid":
+            fg = _find(pf, "fgColor")
+            if fg is not None:
+                rgb = fg.get("rgb")
+                if not rgb and fg.get("theme") is not None:
+                    rgb = _THEME_RGB.get(_int(fg.get("theme")), None)
+        fills.append(_color(rgb))
+    bolds = []
+    fo = _find(root, "fonts")
+    for f in (fo if fo is not None else []):
+        bolds.append(_find(f, "b") is not None)
+    out = []
+    cx = _find(root, "cellXfs")
+    for xf in (cx if cx is not None else []):
+        fid = _int(xf.get("fillId"), 0)
+        nid = _int(xf.get("numFmtId"), 0)
+        al = _find(xf, "alignment")
+        bold = False
+        try:
+            bold = bolds[_int(xf.get("fontId"), 0)]
+        except (IndexError, TypeError):
+            pass
+        out.append({
+            "fill": fills[fid] if 0 <= fid < len(fills) else None,
+            "align": (al.get("horizontal") if al is not None else None),
+            "bold": bold,
+            "fmt": numfmts.get(nid, ""),
+            "numfmt": nid,
+        })
+    return out
+
+
+def _color(rgb):
+    if not rgb:
+        return None
+    rgb = rgb.strip()
+    if len(rgb) == 8:
+        rgb = rgb[2:]
+    return "#" + rgb.lower() if re.fullmatch(r"[0-9A-Fa-f]{6}", rgb) else None
+
+
+def _fmt_cell(text, st):
+    """把原始单元格值按数字格式粗化为可读文本。"""
+    try:
+        v = float(text)
+    except (TypeError, ValueError):
+        return text
+    fmt = (st or {}).get("fmt") or ""
+    clean = re.sub(r'"[^"]*"', "", re.sub(r"\[[^\]]*\]", "", fmt.split(";")[0]))
+    low = clean.lower()
+    if "%" in clean:
+        s = "%.1f" % (v * 100.0)
+        return s.rstrip("0").rstrip(".") + "%"
+    is_date = (st or {}).get("numfmt") in _DATE_FMT_IDS or re.search(r"(yy|dd|d/m|m/d|mmm)", low)
+    if is_date:
+        try:
+            import datetime
+            dt = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=v)
+            if v >= 1:
+                return "%04d-%02d-%02d" % (dt.year, dt.month, dt.day)
+        except (ValueError, OverflowError):
+            pass
+    if v == int(v) and abs(v) < 1e15:
+        return "%d" % int(v)
+    return ("%.3f" % v).rstrip("0").rstrip(".")
+
+
 def _analyze(pkg):
     shared = _shared_strings(pkg)
+    styles = _style_table(pkg)
     sheets = []
     for name, part in _sheet_parts(pkg):
         try:
@@ -536,21 +627,68 @@ def _analyze(pkg):
                 "x": x, "y": y,
                 "w": geom.x(c1 + 1) - geom.x(c0),
                 "h": geom.y(r1 + 1) - geom.y(r0),
+                "s": _int(c.get("s"), 0),
             })
             seen.add(text)
         titles.sort(key=lambda t: (t["y"], t["x"]))
+
+        cells = []
+        for c in _iter(root, "c"):
+            ref = c.get("r") or ""
+            m = re.fullmatch(r"([A-Za-z]+)(\d+)", ref)
+            if not m:
+                continue
+            col, row = _col_index(m.group(1)), int(m.group(2)) - 1
+            if col > 200 or row > 400:
+                continue
+            text = _cell_text(c, shared)
+            if not text.strip():
+                continue
+            bbox = _merge_bbox(merges, ref)
+            if bbox is None:
+                continue
+            c0, r0, c1, r1 = bbox
+            x, y = geom.x(c0), geom.y(r0)
+            w, h = geom.x(c1 + 1) - x, geom.y(r1 + 1) - y
+            if w <= 1 or h <= 1:
+                continue
+            cells.append({
+                "ref": ref, "x": x, "y": y, "w": w, "h": h,
+                "c0": c0, "r0": r0, "c1": c1, "r1": r1,
+                "text": text if len(text) <= 400 else text[:400] + "…",
+                "s": _int(c.get("s"), 0),
+            })
+            if len(cells) >= 2500:
+                break
 
         sheets.append({
             "name": name, "part": part, "geom": geom,
             "width": W, "height": H,
             "pics": pics, "logo": logo, "stamp": stamp, "titles": titles,
+            "cells": cells,
         })
     return sheets
 
 
+_INSPECT_CACHE = {}
+
+
 def inspect(path):
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _INSPECT_CACHE:
+        return _INSPECT_CACHE[key]
     pkg = _Package(path)
-    return {"sheet_count": len(_sheet_parts(pkg)), "sheets": _analyze(pkg)}
+    info = {"sheet_count": len(_sheet_parts(pkg)),
+            "sheets": _analyze(pkg), "styles": _style_table(pkg)}
+    if key is not None:
+        if len(_INSPECT_CACHE) > 8:
+            _INSPECT_CACHE.clear()
+        _INSPECT_CACHE[key] = info
+    return info
 
 
 # ---------------------------------------------------------------- 文字替换
@@ -937,14 +1075,22 @@ FONT_PATHS = [
 ]
 
 
+_FONT_CACHE = {}
+
+
 def _font(size):
-    for path in FONT_PATHS:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, max(8, int(size)))
-            except Exception:
-                continue
-    return ImageFont.load_default()
+    size = max(7, int(size))
+    if size not in _FONT_CACHE:
+        font = None
+        for path in FONT_PATHS:
+            if os.path.exists(path):
+                try:
+                    font = ImageFont.truetype(path, size)
+                    break
+                except Exception:
+                    continue
+        _FONT_CACHE[size] = font or ImageFont.load_default()
+    return _FONT_CACHE[size]
 
 
 def _fit_box(w, h, bw, bh):
@@ -952,21 +1098,89 @@ def _fit_box(w, h, bw, bh):
     return max(1, int(w * s)), max(1, int(h * s))
 
 
+def _ellipsize(text, font, maxw):
+    if font.getlength(text) <= maxw:
+        return text
+    while text and font.getlength(text + "…") > maxw:
+        text = text[:-1]
+    return text + "…"
+
+
+def _wrap_px(text, font, maxw):
+    lines = []
+    for para in text.split("\n"):
+        cur = ""
+        for ch in para:
+            if not cur or font.getlength(cur + ch) <= maxw:
+                cur += ch
+            else:
+                lines.append(cur)
+                cur = ch
+        lines.append(cur)
+    return lines
+
+
+def _draw_block(canvas, d, x, y, w, h, text, base, color=(31, 39, 51), align="left"):
+    """在矩形里折行、按高度缩字号，超出部分裁掉。"""
+    w, h = max(10, int(w)), max(10, int(h))
+    tile = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    td = ImageDraw.Draw(tile)
+    size = max(7, min(int(base), 46))
+    while True:
+        font = _font(size)
+        lines = _wrap_px(text, font, max(8, w - 4))
+        lh = size * 1.18
+        if lh * len(lines) <= h - 2 or size <= 7:
+            break
+        size = int(size * 0.92) if size > 12 else size - 1
+    ty = max(0.0, (h - lh * len(lines)) / 2.0)
+    for line in lines:
+        if ty >= h:
+            break
+        tw = font.getlength(line)
+        tx = 2
+        if align == "center":
+            tx = max(2.0, (w - tw) / 2.0)
+        elif align == "right":
+            tx = max(2.0, w - tw - 2)
+        td.text((tx, ty), line, font=font, fill=color)
+        ty += lh
+    canvas.paste(tile, (int(x), int(y)), tile)
+
+
+def _numeric(text):
+    try:
+        float(text.replace(",", "").replace("%", "").strip())
+        return True
+    except ValueError:
+        return False
+
+
 def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
                    opacity=0.95, new_title="", old_title="", sheet_rule="全部"):
-    """画一张示意图，返回 (PIL Image, 说明文字)。"""
+    """按真实单元格内容绘制预览，返回 (PIL Image, 说明文字)。"""
     info = inspect(path)
     sheets = info["sheets"]
+    styles = info.get("styles") or []
     if not sheets:
         raise ValueError("这个 Excel 里没读到工作表。")
     selected = parse_sheet_rule(sheet_rule, len(sheets))
-    sheet = next((sh for idx, sh in enumerate(sheets, 1) if idx in selected), sheets[0])
+    cand = [sh for i, sh in enumerate(sheets, 1) if i in selected] or sheets
+
+    def _score(sh):
+        return ((2.0 if sh["titles"] else 0) + (1.0 if sh["logo"] else 0)
+                + (0.4 if sh["stamp"] else 0)
+                + 0.3 * min(len(sh["cells"]), 300) / 300.0)
+
+    sheet = max(cand, key=_score)
 
     W, H = sheet["width"], sheet["height"]
-    pad = 26.0
-    scale = min(1000.0 / (W + pad * 2), 780.0 / (H + pad * 2))
+    pad = 20.0
+    scale = 2000.0 / (W + pad * 2)
+    if (H + pad * 2) * scale > 2800.0:
+        scale = 2800.0 / (H + pad * 2)
     iw, ih = int((W + pad * 2) * scale), int((H + pad * 2) * scale)
-    canvas = Image.new("RGB", (max(iw, 200), max(ih, 160)), "#eef2f7")
+    canvas = Image.new("RGB", (max(iw, 320), max(ih, 200)), "#e6ebf2")
     d = ImageDraw.Draw(canvas)
     ox, oy = pad * scale, pad * scale
 
@@ -976,66 +1190,125 @@ def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
     def Y(v):
         return oy + v * scale
 
-    d.rectangle([X(0), Y(0), X(W), Y(H)], fill="white", outline="#d9e0ea")
-
+    d.rectangle([X(0), Y(0), X(W), Y(H)], fill="white")
     geom = sheet["geom"]
+
+    for cell in sheet["cells"]:
+        st = styles[cell["s"]] if 0 <= cell["s"] < len(styles) else None
+        fill = (st or {}).get("fill")
+        if fill and fill not in ("#ffffff", "#000000"):
+            d.rectangle([X(cell["x"]), Y(cell["y"]),
+                         X(cell["x"] + cell["w"]) - 1, Y(cell["y"] + cell["h"]) - 1], fill=fill)
+
     xcol, col = 0, 0
     while xcol < W - 1 and col < 400:
         xcol = geom.x(col + 1)
         if xcol >= W:
             break
-        d.line([X(xcol), Y(0), X(xcol), Y(H)], fill="#edf1f6")
+        d.line([X(xcol), Y(0), X(xcol), Y(H)], fill="#e3e8ef")
         col += 1
     yrow, row = 0, 0
     while yrow < H - 1 and row < 400:
         yrow = geom.y(row + 1)
         if yrow >= H:
             break
-        d.line([X(0), Y(yrow), X(W), Y(yrow)], fill="#edf1f6")
+        d.line([X(0), Y(yrow), X(W), Y(yrow)], fill="#e3e8ef")
         row += 1
 
-    accent = (176, 42, 48)
-    muted = (138, 148, 163)
+    title = sheet["titles"][0] if sheet["titles"] else None
+    title_ref = (title["ref"] or "").upper() if title else None
 
-    title_box = sheet["titles"][0] if sheet["titles"] else None
-    if title_box:
-        text = new_title.strip() or title_box["text"]
-        fsize = max(10, min(40, title_box["h"] * scale * 0.55))
-        font = _font(fsize)
-        d.text((X(title_box["x"]) + 6, Y(title_box["y"]) + (title_box["h"] * scale - fsize) / 2),
-               text, fill=(31, 39, 51), font=font)
-        tag_font = _font(max(9, fsize * 0.5))
-        tag_y = max(2, Y(title_box["y"]) - fsize * 0.5 - 6)
-        d.text((X(title_box["x"]) + 2, tag_y), "抬头", fill=accent, font=tag_font)
+    occ = {}
+    for cell in sheet["cells"]:
+        for r in range(cell["r0"], cell["r1"] + 1):
+            for c in range(cell["c0"], cell["c1"] + 1):
+                occ[(r, c)] = cell["x"]
+
+    for cell in sheet["cells"]:
+        if title_ref and (cell["ref"] or "").upper() == title_ref:
+            continue
+        st = styles[cell["s"]] if 0 <= cell["s"] < len(styles) else {}
+        text = _fmt_cell(cell["text"], st)
+        if not text.strip():
+            continue
+        x0, y0 = X(cell["x"]), Y(cell["y"])
+        w = max(4.0, cell["w"] * scale)
+        h = max(4.0, cell["h"] * scale)
+        size = max(8, min(30, int(h * 0.62)))
+        font = _font(size)
+        align = st.get("align") or ("right" if _numeric(text) else "left")
+        limit = cell["x"] + cell["w"]
+        if align not in ("center", "right"):
+            c = cell["c1"] + 1
+            while c <= 200 and (cell["r0"], c) not in occ:
+                c += 1
+            if c <= 200:
+                limit = occ[(cell["r0"], c)]
+            else:
+                limit = W
+        maxw = max(6.0, (limit - cell["x"]) * scale - 4)
+        one = _ellipsize(text.replace("\n", " "), font, maxw)
+        tw = font.getlength(one)
+        if align == "center":
+            tx = x0 + (cell["w"] * scale - tw) / 2.0
+        elif align == "right":
+            tx = x0 + w - tw - 2
+        else:
+            tx = x0 + 2
+        ty = y0 + (h - size) / 2.0 - 1
+        color = (33, 37, 43)
+        if st.get("bold") and size >= 11:
+            d.text((tx, ty), one, font=font, fill=color, stroke_width=1, stroke_fill=color)
+        else:
+            d.text((tx, ty), one, font=font, fill=color)
+
+    if title:
+        nlines = max(1, len(title["text"].split("\n")))
+        base = (title["h"] * scale) / (nlines * 1.18)
+        tst = styles[title["s"]] if 0 <= title["s"] < len(styles) else {}
+        talign = tst.get("align") if tst.get("align") in ("center", "right") else "left"
+        _draw_block(canvas, d, X(title["x"]), Y(title["y"]),
+                    title["w"] * scale, title["h"] * scale,
+                    new_title.strip() or title["text"], base, align=talign)
     elif new_title.strip():
-        font = _font(max(10, 22 * scale * 2))
-        d.text((X(0) + 8, Y(0) + 6), new_title.strip(), fill=(31, 39, 51), font=font)
-        d.text((X(0) + 8, Y(0) - 18), "抬头（未定位到原单元格）", fill=muted, font=_font(11))
+        _draw_block(canvas, d, X(0) + 6, Y(0), min(W * scale, 900),
+                    max(24.0, H * scale * 0.12), new_title.strip(), 14)
+
+    stamp_box = sheet["stamp"]
+    for p in sheet["pics"]:
+        if p is sheet["logo"] and logo is not None:
+            continue
+        if p is stamp_box and stamp is not None:
+            continue
+        data = p.get("data")
+        if not data or p["w"] * p["h"] > 0.55 * W * H:
+            continue
+        try:
+            im = Image.open(io.BytesIO(data))
+            im.load()
+            im = im.convert("RGBA")
+        except Exception:
+            continue
+        tw, th = max(1, int(p["w"] * scale)), max(1, int(p["h"] * scale))
+        if tw * th > 6000000:
+            continue
+        im = im.resize((tw, th), Image.LANCZOS)
+        canvas.paste(im, (int(X(p["x"])), int(Y(p["y"]))), im)
 
     logo_box = sheet["logo"]
-    if logo is not None:
-        lw, lh = _fit_box(logo.width, logo.height, logo_box["w"] if logo_box else 150,
-                          logo_box["h"] if logo_box else 60)
-        lg = logo.convert("RGBA")
-        lg.thumbnail((lw, lh), Image.LANCZOS)
-        if logo_box:
-            lx = X(logo_box["x"] + (logo_box["w"] - lg.width / scale) / 2)
-            ly = Y(logo_box["y"] + (logo_box["h"] - lg.height / scale) / 2)
-            d.rectangle([X(logo_box["x"]), Y(logo_box["y"]), X(logo_box["x"] + logo_box["w"]),
-                         Y(logo_box["y"] + logo_box["h"])], outline=accent)
-        else:
-            lx, ly = X(0) + 10, Y(0) + 10
+    if logo is not None and logo_box:
+        lw, lh = _fit_box(logo.width, logo.height, logo_box["w"], logo_box["h"])
+        lg = logo.convert("RGBA").copy()
+        lg.thumbnail((max(1, int(lw * scale)), max(1, int(lh * scale))), Image.LANCZOS)
+        lx = X(logo_box["x"] + (logo_box["w"] - lg.width / scale) / 2)
+        ly = Y(logo_box["y"] + (logo_box["h"] - lg.height / scale) / 2)
         canvas.paste(lg, (int(lx), int(ly)), lg)
-        d.text((int(lx), int(ly) - 16), "LOGO", fill=accent, font=_font(11))
-    elif not logo_box:
-        d.text((X(0) + 10, Y(0) + 10), "未找到顶部 LOGO（不会替换）", fill=muted, font=_font(12))
 
     if stamp is not None:
         sw = _px(size_mm)
         sh_ = sw * stamp.height / max(1, stamp.width)
-        if sheet["stamp"]:
-            s = sheet["stamp"]
-            bx, by, bw, bh = s["x"], s["y"], s["w"], s["h"]
+        if stamp_box:
+            bx, by, bw, bh = stamp_box["x"], stamp_box["y"], stamp_box["w"], stamp_box["h"]
         else:
             bx = max(0.0, W - _px(margin_mm) - sw)
             by = max(0.0, H - _px(margin_mm) - sh_)
@@ -1044,16 +1317,13 @@ def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
         tw, th = max(1, int(bw * scale)), max(1, int(bh * scale))
         sg = sg.resize((tw, th), Image.LANCZOS)
         canvas.paste(sg, (int(X(bx)), int(Y(by))), sg)
-        d.rectangle([X(bx), Y(by), X(bx) + tw, Y(by) + th], outline=accent)
-        d.text((int(X(bx)), int(Y(by)) - 16), "印章", fill=accent, font=_font(11))
-    elif sheet["stamp"]:
-        s = sheet["stamp"]
-        d.rectangle([X(s["x"]), Y(s["y"]), X(s["x"] + s["w"]), Y(s["y"] + s["h"])], outline=muted)
-        d.text((int(X(s["x"])), int(Y(s["y"])) - 16), "已有印章（未选新章，不替换）", fill=muted, font=_font(11))
 
     bits = ["表「%s」" % sheet["name"]]
     bits.append("抬头 %d 处" % len(sheet["titles"]) if sheet["titles"] else "抬头未定位")
-    bits.append("LOGO " + ("有" if sheet["logo"] else "未找到"))
-    bits.append("印章 " + ("替换" if sheet["stamp"] else "新增") if stamp is not None
-                else ("已有" if sheet["stamp"] else "无"))
-    return canvas, "示意图 · " + " · ".join(bits)
+    bits.append("LOGO " + ("替换" if logo is not None and sheet["logo"]
+                           else ("有（未换）" if sheet["logo"] else "未找到")))
+    if stamp is not None:
+        bits.append("印章 " + ("替换" if sheet["stamp"] else "新增"))
+    else:
+        bits.append("印章 " + ("保留原有" if sheet["stamp"] else "未选"))
+    return canvas, "预览 · " + " · ".join(bits) + " · 版式近似"
