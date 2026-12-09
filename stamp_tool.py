@@ -222,14 +222,22 @@ class App:
         self._style()
         self._build()
         self._load_settings()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll)
+
+    def _on_close(self):
+        self._save_settings()
+        self.root.destroy()
 
     # ---------- 基础 ----------
     def _center(self):
         self.root.update_idletasks()
-        w, h = 1200, 820
-        x = (self.root.winfo_screenwidth() - w) // 2
-        y = max(0, (self.root.winfo_screenheight() - h) // 2 - 20)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w = min(1320, sw - 80)
+        h = min(900, sh - 120)
+        x = (sw - w) // 2
+        y = max(0, (sh - h) // 2 - 20)
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
     def _style(self):
