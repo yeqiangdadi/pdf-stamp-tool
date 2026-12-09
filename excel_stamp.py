@@ -31,7 +31,7 @@ REL_IMAGE = NS_R + "/image"
 REL_DRAWING = NS_R + "/drawing"
 CT_DRAWING = "application/vnd.openxmlformats-officedocument.drawing+xml"
 
-COMPANY_RE = re.compile(r"(公司|集团|有限|厂|Co\.|Ltd|Inc|LLC|GmbH|Corp)", re.I)
+COMPANY_RE = re.compile(r"(公司|集团|有限|厂|Co\.|Ltd|Inc|LLC|GmbH|Corp|LIMIT|LIMT)", re.I)
 EXCEL_EXT = (".xlsx", ".xlsm")
 
 
@@ -58,6 +58,18 @@ def _find(el, name):
 
 def _texts(el):
     return "".join((t.text or "") for t in _iter(el, "t"))
+
+
+_CHARREF = re.compile(r"&#(?:x([0-9A-Fa-f]+)|(\d+));")
+
+
+def _unescape_all(s):
+    def rep(m):
+        try:
+            return chr(int(m.group(1), 16) if m.group(1) else int(m.group(2)))
+        except (TypeError, ValueError):
+            return m.group(0)
+    return unescape(_CHARREF.sub(rep, s))
 
 
 def _int(v, default=0):
@@ -485,7 +497,15 @@ def _analyze(pkg):
                   and p["x"] + p["w"] / 2 >= 0.5 * W and p["y"] + p["h"] / 2 >= 0.5 * H]
         stamp = max(stamps, key=lambda p: p["red"]) if stamps else None
 
-        logos = [p for p in pics if p is not stamp and p["y"] <= 0.3 * H]
+        def _is_logo(p):
+            w, h = p["w"], p["h"]
+            if not w or not h or p["y"] > 0.25 * H:
+                return False
+            if w > max(260.0, 0.25 * W) or h > max(200.0, 0.25 * H):
+                return False
+            return 0.35 <= w / h <= 3.2
+
+        logos = [p for p in pics if p is not stamp and _is_logo(p)]
         logo = min(logos, key=lambda p: (p["y"], -p["w"] * p["h"])) if logos else None
 
         titles = []
@@ -501,19 +521,24 @@ def _analyze(pkg):
             text = _cell_text(c, shared).strip()
             if len(text) < 4 or text in seen:
                 continue
-            if not COMPANY_RE.search(text):
+            first = re.split(r"[\r\n]", text, 1)[0].strip() or text
+            if not COMPANY_RE.search(first[:120]):
                 continue
             bbox = _merge_bbox(merges, ref)
             if bbox is None:
                 continue
             c0, r0, c1, r1 = bbox
+            x, y = geom.x(c0), geom.y(r0)
+            if x > 0.55 * W or y > 0.3 * H:
+                continue
             titles.append({
                 "ref": ref, "text": text,
-                "x": geom.x(c0), "y": geom.y(r0),
+                "x": x, "y": y,
                 "w": geom.x(c1 + 1) - geom.x(c0),
                 "h": geom.y(r1 + 1) - geom.y(r0),
             })
             seen.add(text)
+        titles.sort(key=lambda t: (t["y"], t["x"]))
 
         sheets.append({
             "name": name, "part": part, "geom": geom,
@@ -554,14 +579,15 @@ def _replace_in_shared(pkg, old, new):
         return 0
     text = pkg.text(name)
     count = 0
-    new_si = '<si><t xml:space="preserve">%s</t></si>' % escape(new)
 
     def repl(m):
         nonlocal count
-        inner = "".join(re.findall(r"<t[^>]*>(.*?)</t>", m.group(1), re.S))
-        if unescape(inner).strip() == old.strip():
+        inner = _unescape_all("".join(re.findall(r"<t[^>]*>(.*?)</t>", m.group(1), re.S)))
+        if inner.strip() == old.strip():
             count += 1
-            return new_si
+            rpr = re.search(r"<r>\s*(<rPr>.*?</rPr>)", m.group(1), re.S)
+            return '<si>%s<t xml:space="preserve">%s</t></si>' % (
+                rpr.group(1) if rpr else "", escape(new))
         return m.group(0)
 
     text = re.sub(r"<si\b[^>]*>(.*?)</si>", repl, text, flags=re.S)
@@ -582,10 +608,12 @@ def _replace_inline_cell(pkg, sheet_part, ref, old, new):
     is_el = re.search(r"<is>.*?</is>", cell, re.S)
     if not is_el:
         return 0
-    current = unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", is_el.group(0), re.S)))
+    current = _unescape_all("".join(re.findall(r"<t[^>]*>(.*?)</t>", is_el.group(0), re.S)))
     if current.strip() != old.strip():
         return 0
-    new_cell = cell[:is_el.start()] + '<is><t xml:space="preserve">%s</t></is>' % escape(new) + cell[is_el.end():]
+    rpr = re.search(r"<r>\s*(<rPr>.*?</rPr>)", is_el.group(0), re.S)
+    new_cell = cell[:is_el.start()] + '<is>%s<t xml:space="preserve">%s</t></is>' % (
+        rpr.group(1) if rpr else "", escape(new)) + cell[is_el.end():]
     pkg.put(sheet_part, text[:m.start()] + new_cell + text[m.end():])
     return 1
 
