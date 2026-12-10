@@ -25,6 +25,7 @@ EMU_PX = 9525.0  # 1 px @96dpi
 NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
 
 REL_IMAGE = NS_R + "/image"
@@ -44,6 +45,14 @@ _DATE_FMT_IDS = set(range(14, 23)) | {45, 46, 47}
 
 def _local(tag):
     return tag.rsplit("}", 1)[-1]
+
+
+def _tostring(root):
+    """序列化 OOXML 部件时保持默认命名空间，避免出现 ns0: 前缀。"""
+    uri = root.tag[1:].split("}", 1)[0] if root.tag.startswith("{") else ""
+    if uri in (NS_REL, NS_CT):
+        ET.register_namespace("", uri)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def _iter(el, name):
@@ -174,25 +183,39 @@ def _add_rel(pkg, rels_name, rel_type, target):
     if not pkg.exists(rels_name):
         pkg.put(rels_name, '<Relationships xmlns="%s"></Relationships>' % NS_REL)
     text = pkg.text(rels_name)
-    if "</Relationships>" not in text:
-        text = re.sub(r"<Relationships([^>]*)/>", r"<Relationships\1></Relationships>", text)
+    opening = re.search(r"<(\w+:)?Relationships\b", text)
+    if opening is None:
+        raise ValueError("绘图关系文件格式异常，无法挂接图片。")
+    prefix = opening.group(1) or ""
+    close = "</%sRelationships>" % prefix
+    if close not in text:
+        text = re.sub(r"<%sRelationships([^>]*)/>" % re.escape(prefix),
+                      r"<%sRelationships\1></%sRelationships>" % (prefix, prefix), text, count=1)
+    if close not in text:
+        raise ValueError("绘图关系文件格式异常，无法挂接图片。")
     nums = [int(x) for x in re.findall(r'Id="rId(\d+)"', text)]
     rid = "rId%d" % (max(nums) + 1 if nums else 1)
-    tag = '<Relationship Id="%s" Type="%s" Target="%s"/>' % (rid, rel_type, target)
-    pkg.put(rels_name, text.replace("</Relationships>", tag + "</Relationships>"))
+    tag = '<%sRelationship Id="%s" Type="%s" Target="%s"/>' % (prefix, rid, rel_type, target)
+    pkg.put(rels_name, text.replace(close, tag + close))
     return rid
 
 
 def _set_rel_target(pkg, rels_name, rid, new_target):
     text = pkg.text(rels_name)
+    found = []
 
     def repl(m):
         tag = m.group(0)
         if ('Id="%s"' % rid) not in tag:
             return tag
-        return re.sub(r'(\bTarget=")([^"]*)(")', lambda mm: mm.group(1) + new_target + mm.group(3), tag, count=1)
+        found.append(tag)
+        return re.sub(r'(\bTarget=")([^"]*)(")', lambda mm: mm.group(1) + new_target + mm.group(3),
+                      tag, count=1)
 
-    pkg.put(rels_name, re.sub(r"<Relationship\b[^>]*/>", repl, text))
+    updated = re.sub(r"<(?:\w+:)?Relationship\b[^>]*/>", repl, text)
+    if not found:
+        raise ValueError("找不到图片的关系记录（%s），无法替换。" % rid)
+    pkg.put(rels_name, updated)
 
 
 def _ensure_default_ct(pkg, ext, ctype):
@@ -1167,6 +1190,7 @@ def process(src, dst, new_title="", old_title="", logo=None, stamp=None,
     if stamp is not None:
         stamp_png = _as_png(_apply_opacity(stamp, opacity))
     selected = parse_sheet_rule(sheet_rule, len(sheets))
+    skipped_no_stamp = 0
     for idx, sh in enumerate(sheets, start=1):
         if idx not in selected:
             continue
@@ -1179,7 +1203,9 @@ def process(src, dst, new_title="", old_title="", logo=None, stamp=None,
             else:
                 warnings.append("表「%s」没能插入印章。" % sh["name"])
         elif sh["stamp"] is None and sh["pics"]:
-            warnings.append("表「%s」没有印章（未选印章图，跳过盖章）。" % sh["name"])
+            skipped_no_stamp += 1
+    if skipped_no_stamp:
+        warnings.append("%d 个表没有印章（未选印章图，跳过盖章）" % skipped_no_stamp)
 
     _prune_media(pkg)
     tmp = dst + ".part"

@@ -253,7 +253,7 @@ def _remap_drawing(pkg, drawing, selected, targets):
     for rid in old_rids - referenced:
         rels_root.remove(rels[rid])
     pkg.put(drawing, xml)
-    pkg.files[rels_part] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+    pkg.files[rels_part] = xl._tostring(rels_root)
 
 
 def _clean_media(pkg, old_media):
@@ -282,13 +282,11 @@ def _clean_media(pkg, old_media):
         ET.SubElement(root, tag, {"Extension": "png", "ContentType": "image/png"})
         changed = True
     if changed:
-        pkg.files[content_types] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        pkg.files[content_types] = xl._tostring(root)
 
 
-def _save_export(pkg, src, revision, suffix="-授权签章已替换"):
-    directory, name = os.path.split(src)
-    directory = directory or "."
-    stem, ext = os.path.splitext(name)
+def _write_to(pkg, dst, src, revision):
+    directory = os.path.dirname(dst) or "."
     descriptor, temp = tempfile.mkstemp(dir=directory, prefix=".signature-", suffix=".part")
     os.close(descriptor)
     try:
@@ -298,22 +296,7 @@ def _save_export(pkg, src, revision, suffix="-授权签章已替换"):
                 raise ValueError("导出的工作簿校验失败。")
         if file_revision(src) != revision:
             raise ValueError("源文件已变动，请重新匹配。")
-        number = 1
-        while True:
-            ending = "" if number == 1 else " (%d)" % number
-            dst = os.path.join(directory, stem + suffix + ending + ext)
-            try:
-                with open(dst, "xb"):
-                    pass
-                break
-            except FileExistsError:
-                number += 1
-        try:
-            os.replace(temp, dst)
-        except OSError:
-            os.remove(dst)
-            raise
-        return dst
+        os.replace(temp, dst)
     finally:
         if os.path.exists(temp):
             os.remove(temp)
@@ -371,7 +354,7 @@ def _drop_anchors(pkg, drawing, selected):
     referenced = {value for node in ET.fromstring(xml).iter() for value in node.attrib.values()}
     for rid in old_rids - referenced:
         rels_root.remove(rels[rid])
-    pkg.files[rels_part] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+    pkg.files[rels_part] = xl._tostring(rels_root)
 
 
 def _drawing_is_empty(xml):
@@ -399,7 +382,7 @@ def _drop_drawing(pkg, drawing):
     for owner, rels_name, root, rel in targets:
         rid = rel.get("Id")
         root.remove(rel)
-        pkg.files[rels_name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        pkg.files[rels_name] = xl._tostring(root)
         if owner in pkg.files:
             pkg.put(owner, re.sub(r'<drawing\b[^>]*r:id="%s"[^>]*/>' % re.escape(rid), "",
                                   pkg.text(owner)))
@@ -410,44 +393,35 @@ def _drop_drawing(pkg, drawing):
         for child in list(root):
             if (child.get("PartName") or "").lstrip("/") == drawing:
                 root.remove(child)
-        pkg.files[content_types] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        pkg.files[content_types] = xl._tostring(root)
 
     pkg.removed.add(drawing)
     pkg.removed.add(xl._rels_part(drawing))
 
 
-def delete_reviewed(src, matches):
-    """Remove the exact picture locations reviewed by the user and export a copy."""
-    pkg, revision, pictures = _reviewed_pictures(src, matches)
-    by_drawing = defaultdict(list)
-    old_media = set()
-    for pic in pictures:
-        by_drawing[pic["drawing"]].append(pic)
-        old_media.add(pic["media"])
-    for drawing, selected in by_drawing.items():
-        _drop_anchors(pkg, drawing, selected)
-        if drawing in pkg.files and _drawing_is_empty(pkg.text(drawing)):
-            _drop_drawing(pkg, drawing)
-    _clean_media(pkg, old_media)
-    return _save_export(pkg, src, revision, suffix="-签章已删除")
-
-
-def replace_reviewed(src, matches, replacement):
-    """Export one workbook, using only the exact picture locations reviewed by the user."""
+def apply_reviewed(src, matches, replacement, dst):
+    """Remove (replacement is None) or replace the reviewed pictures, writing dst."""
     pkg, revision, pictures = _reviewed_pictures(src, matches)
     old_media = set()
-    targets = {}
-    new_media = {}
-    for pic in pictures:
-        aspect = round(pic["w"] / pic["h"], 4)
-        if aspect not in new_media:
-            new_media[aspect] = xl._add_media(pkg, xl._as_png(_fit_image(replacement, aspect)))
-        targets[_key(pic)] = new_media[aspect]
-        old_media.add(pic["media"])
     by_drawing = defaultdict(list)
     for pic in pictures:
         by_drawing[pic["drawing"]].append(pic)
-    for drawing, selected in by_drawing.items():
-        _remap_drawing(pkg, drawing, selected, targets)
+        old_media.add(pic["media"])
+    if replacement is None:
+        for drawing, selected in by_drawing.items():
+            _drop_anchors(pkg, drawing, selected)
+            if drawing in pkg.files and _drawing_is_empty(pkg.text(drawing)):
+                _drop_drawing(pkg, drawing)
+    else:
+        targets = {}
+        new_media = {}
+        for pic in pictures:
+            aspect = round(pic["w"] / pic["h"], 4)
+            if aspect not in new_media:
+                new_media[aspect] = xl._add_media(pkg, xl._as_png(_fit_image(replacement, aspect)))
+            targets[_key(pic)] = new_media[aspect]
+        for drawing, selected in by_drawing.items():
+            _remap_drawing(pkg, drawing, selected, targets)
     _clean_media(pkg, old_media)
-    return _save_export(pkg, src, revision)
+    _write_to(pkg, dst, src, revision)
+    return len(pictures)

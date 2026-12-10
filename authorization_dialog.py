@@ -23,7 +23,7 @@ class AuthorizationDialog:
         self.busy = False
         self.matches = []
         self.checked = set()
-        self.exported = set()
+        self.recorded = set()
         self.drag_start = None
         self.selection_box = None
 
@@ -65,7 +65,8 @@ class AuthorizationDialog:
         self.sheet_box.bind("<<ComboboxSelected>>", self._load_view)
 
         ttk.Label(self.setup, text="在下方拖框选中一枚完整的授权签章。将查找已添加的 Excel 工作簿；"
-                                   "不选新签章图片时，查找结果会被直接删除。").pack(
+                                   "不选新签章图片时，查找结果记为删除。记录后点主窗口「开始处理」，"
+                                   "签章与抬头 / LOGO / 印章合成一个文件输出。").pack(
             anchor="w", pady=(0, 8))
         area = ttk.Frame(self.setup)
         area.pack(fill="both", expand=True)
@@ -289,7 +290,7 @@ class AuthorizationDialog:
         self.matches, errors = result
         self._show_errors("部分工作簿无法扫描", errors)
         self.checked = set(range(len(self.matches)))
-        self.exported.clear()
+        self.recorded.clear()
         self.results.delete(*self.results.get_children())
         for index, match in enumerate(self.matches):
             self.results.insert("", "end", iid=str(index), values=(
@@ -307,6 +308,7 @@ class AuthorizationDialog:
         action = "删除" if remove else "替换"
         self.review_status.configure(text="找到 %d 处匹配。点击每行查看%s前后；勾选列可取消勾选；"
                                          "「移除」列或 Delete 键可从本次结果中移除该行。"
+                                         "「记录」后关掉本窗口，在主界面点「开始处理」输出文件。"
                                          % (len(self.matches), action))
         self._update_apply_button()
         self.results.selection_set("0")
@@ -343,14 +345,14 @@ class AuthorizationDialog:
         if self.busy or not indices:
             return
         kept = [(i, match) for i, match in enumerate(self.matches)
-                if i not in indices or match.path in self.exported]
+                if i not in indices or match.path in self.recorded]
         if len(kept) == len(self.matches):
             return
         self.matches = [match for _, match in kept]
         self.checked = {new for new, (old, _) in enumerate(kept) if old in self.checked}
         self.results.delete(*self.results.get_children())
         for index, match in enumerate(self.matches):
-            use = ("已导出" if match.path in self.exported
+            use = ("已记录" if match.path in self.recorded
                    else "✓" if index in self.checked else "")
             self.results.insert("", "end", iid=str(index), values=(
                 use, os.path.basename(match.path), match.sheet,
@@ -371,7 +373,7 @@ class AuthorizationDialog:
         if self.busy or not selection:
             return
         index = int(selection[0])
-        if self.matches[index].path in self.exported:
+        if self.matches[index].path in self.recorded:
             return
         self.checked.symmetric_difference_update({index})
         self.results.set(str(index), "use", "✓" if index in self.checked else "")
@@ -380,16 +382,16 @@ class AuthorizationDialog:
     def _set_all(self, checked):
         if self.busy:
             return
-        self.checked = ({i for i, match in enumerate(self.matches) if match.path not in self.exported}
+        self.checked = ({i for i, match in enumerate(self.matches) if match.path not in self.recorded}
                         if checked else set())
         for i, match in enumerate(self.matches):
-            if match.path not in self.exported:
+            if match.path not in self.recorded:
                 self.results.set(str(i), "use", "✓" if i in self.checked else "")
         self._update_apply_button()
 
     def _update_apply_button(self):
         action = "删除" if self.replacement is None else "替换"
-        self.apply_button.configure(text="确认%s所选（%d 处）" % (action, len(self.checked)),
+        self.apply_button.configure(text="记录%s（%d 处）" % (action, len(self.checked)),
                                     state="normal" if self.checked and not self.busy else "disabled")
 
     def _preview_match(self, _event=None):
@@ -419,21 +421,23 @@ class AuthorizationDialog:
         for i in sorted(self.checked):
             jobs[self.matches[i].path].append(self.matches[i])
         replacement = self.replacement
-        remove = replacement is None
         self.apply_button.configure(state="disabled")
         self.back_button.configure(state="disabled")
 
         def work(progress):
-            outputs, errors = {}, []
+            recorded, errors = {}, []
             for i, (path, matches) in enumerate(jobs.items(), 1):
-                progress("正在%s %d / %d · %s" % ("删除" if remove else "导出", i, len(jobs),
-                                                 os.path.basename(path)))
+                progress("正在记录 %d / %d · %s" % (i, len(jobs), os.path.basename(path)))
                 try:
-                    outputs[path] = (stamps.delete_reviewed(path, matches) if remove
-                                     else stamps.replace_reviewed(path, matches, replacement))
-                except Exception as exc:
+                    revision = stamps.file_revision(path)
+                except OSError as exc:
                     errors.append((path, str(exc)))
-            return outputs, errors
+                    continue
+                if any(match.revision != revision for match in matches):
+                    errors.append((path, "文件已变动，请返回重新查找"))
+                    continue
+                recorded[path] = (matches, replacement)
+            return recorded, errors
 
         self._run(work, self.review_status, self._show_outputs)
 
@@ -442,22 +446,25 @@ class AuthorizationDialog:
         if result is None:
             self._update_apply_button()
             return
-        outputs, errors = result
-        count = sum(self.matches[i].path in outputs for i in self.checked)
-        self.exported.update(outputs)
+        recorded, errors = result
+        count = sum(len(matches) for matches, _ in recorded.values())
+        if recorded:
+            self.app.record_authorization(recorded)
+            self.recorded.update(recorded)
         for i, match in enumerate(self.matches):
-            if match.path in outputs:
-                self.results.set(str(i), "use", "已导出" if i in self.checked else "")
+            if match.path in recorded:
+                self.results.set(str(i), "use", "已记录" if i in self.checked else "")
                 self.checked.discard(i)
-        if outputs:
-            self.app.last_out_dir = os.path.dirname(next(iter(outputs.values())))
-        verb, suffix = (("删除", "签章已删除") if self.replacement is None
-                        else ("替换", "授权签章已替换"))
-        self.review_status.configure(
-            text="已导出 %d 个工作簿，共%s %d 处。结果保存在各自原目录，文件名带「-%s」。"
-                 % (len(outputs), verb, count, suffix) if outputs else "未生成文件。")
+        if recorded:
+            verb = "删除" if self.replacement is None else "替换"
+            self.review_status.configure(
+                text="已记录 %d 个工作簿、共%s %d 处签章。关掉本窗口后点「开始处理」，"
+                     "签章会和抬头 / LOGO / 印章写进同一个「-已处理」文件。"
+                     % (len(recorded), verb, count))
+        else:
+            self.review_status.configure(text="没有记录签章。")
         self._update_apply_button()
-        self._show_errors("部分工作簿未导出", errors)
+        self._show_errors("部分工作簿未记录", errors)
 
     def _show_errors(self, title, errors):
         if errors:

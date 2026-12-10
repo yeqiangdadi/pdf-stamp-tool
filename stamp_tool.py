@@ -18,10 +18,11 @@ import pymupdf as fitz
 from PIL import Image, ImageTk
 
 from authorization_dialog import AuthorizationDialog
+import authorization_stamp as stamps
 import excel_stamp as xl
 
 APP_NAME = "PDF / Excel 盖章"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PDFStampTool")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 
@@ -206,6 +207,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.files = []          # (path, pages, status)
+        self.auth_jobs = {}      # path -> (matches, replacement)；点「开始处理」时应用
         self.stamp_base = None   # PIL RGBA, 满墨
         self.stamp_path = ""
         self.stamp_thumb = None
@@ -515,7 +517,9 @@ class App:
         self.logo_lbl.pack(side="left", padx=(10, 0))
 
         hint = tk.Label(body, text="原抬头留空 = 自动识别第一行公司名。新抬头可多行，直接回车换行。"
-                                   "Excel 另存为「原名-已处理」；有章按原位替换，无章盖在内容右下。",
+                                   "有章按原位替换，无章盖在内容右下。"
+                                   "「批量替换授权签章」只记录查找结果，点「开始处理」时与抬头 / LOGO / 印章"
+                                   "一起写进同一个「原名-已处理」文件。",
                         bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
                         wraplength=560)
         hint.pack(anchor="w", pady=(8, 0))
@@ -534,6 +538,33 @@ class App:
             messagebox.showwarning(APP_NAME, "请先添加要查找的 Excel 文件。", parent=self.root)
             return
         AuthorizationDialog(self, paths, self._current_file())
+
+    def record_authorization(self, entries):
+        """entries: {path: (matches, replacement)}；只登记，点「开始处理」时与其它改动合成一个文件。"""
+        overwritten = []
+        for path, (matches, replacement) in entries.items():
+            current = self.auth_jobs.get(path)
+            if current is not None:
+                old_matches, old_replacement = current
+                same = ((old_replacement is None) == (replacement is None) and
+                        (replacement is None or
+                         (replacement.size == old_replacement.size and
+                          replacement.tobytes() == old_replacement.tobytes())))
+                if not same:
+                    overwritten.append(path)
+                else:
+                    seen = {(m.drawing, m.anchor) for m in old_matches}
+                    matches = list(old_matches) + [m for m in matches
+                                                   if (m.drawing, m.anchor) not in seen]
+                    replacement = old_replacement
+            self.auth_jobs[path] = (list(matches), replacement)
+        total = sum(len(matches) for matches, _ in self.auth_jobs.values())
+        text = "已记录 %d 个文件共 %d 处签章，点「开始处理」一并输出。" % (len(self.auth_jobs), total)
+        if overwritten:
+            text = "已记录 %d 个文件共 %d 处签章（%d 个文件覆盖了之前的记录）。" % (
+                len(self.auth_jobs), total, len(overwritten))
+        self.status.configure(text=text, fg=TEXT)
+        return overwritten
 
     def _preview_soon(self):
         job = getattr(self, "_preview_job", None)
@@ -703,6 +734,7 @@ class App:
 
     def clear_files(self):
         self.files = []
+        self.auth_jobs.clear()
         self._render_tree()
         self.refresh_preview()
 
@@ -711,7 +743,8 @@ class App:
         if not sel:
             return
         idx = int(self.tree.item(sel[0], "tags")[0])
-        self.files.pop(idx)
+        path = self.files.pop(idx)[0]
+        self.auth_jobs.pop(path, None)
         self._render_tree()
         self.refresh_preview()
 
@@ -888,8 +921,8 @@ class App:
             messagebox.showwarning(APP_NAME, "PDF 需要盖章，先选择印章。")
             return False
         if has_excel and not (self._new_title() or self.logo_image is not None
-                              or self.stamp_base is not None):
-            messagebox.showwarning(APP_NAME, "Excel 至少要设置一项：新抬头、新 LOGO 或印章。")
+                              or self.stamp_base is not None or self.auth_jobs):
+            messagebox.showwarning(APP_NAME, "Excel 至少要设置一项：新抬头、新 LOGO、印章或授权签章记录。")
             return False
         if self.stamp_base is not None:
             try:
@@ -977,16 +1010,36 @@ class App:
             try:
                 out = self._output_path(src, params["suffix"] if kind == "pdf" else "-已处理")
                 if kind == "excel":
-                    summary, warnings = xl.process(
-                        src, out, new_title=params["new_title"], old_title=params["old_title"],
-                        logo=params["logo"], stamp=self.stamp_base,
-                        stamp_size_mm=params["size_mm"], margin_mm=params["margin_mm"],
-                        opacity=params["opacity"], sheet_rule=payload)
+                    pending = self.auth_jobs.get(src)
+                    feed, sig_count, sig_verb = src, 0, ""
+                    try:
+                        if pending is not None:
+                            matches, replacement = pending
+                            feed = out + ".auth.part.xlsx"
+                            try:
+                                sig_count = stamps.apply_reviewed(src, matches, replacement, feed)
+                            except Exception as exc:
+                                raise RuntimeError("应用签章记录失败：%s" % exc) from exc
+                            sig_verb = "签章已删除" if replacement is None else "签章已替换"
+                        summary, warnings = xl.process(
+                            feed, out, new_title=params["new_title"], old_title=params["old_title"],
+                            logo=params["logo"], stamp=self.stamp_base,
+                            stamp_size_mm=params["size_mm"], margin_mm=params["margin_mm"],
+                            opacity=params["opacity"], sheet_rule=payload)
+                    finally:
+                        if feed != src and os.path.exists(feed):
+                            os.remove(feed)
+                    if pending is not None:
+                        self.auth_jobs.pop(src, None)
                     self.queue.put(("tick", units))
-                    detail = xl.summary_text(summary)
-                    if warnings:
-                        detail += "；" + "；".join(warnings)
-                    changed = any(summary.values())
+                    parts = []
+                    if sig_count:
+                        parts.append("%s %d 处" % (sig_verb, sig_count))
+                    if any(summary.values()):
+                        parts.append(xl.summary_text(summary))
+                    parts.extend(warnings)
+                    detail = "；".join(parts)
+                    changed = any(summary.values()) or sig_count > 0
                     self.queue.put(("ok", i, out, detail, changed))
                     continue
 
