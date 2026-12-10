@@ -21,6 +21,7 @@ from authorization_dialog import AuthorizationDialog
 import excel_stamp as xl
 
 APP_NAME = "PDF / Excel 盖章"
+APP_VERSION = "1.3.1"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PDFStampTool")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 
@@ -215,7 +216,7 @@ class App:
         self.worker = None
         self.last_out_dir = ""
 
-        root.title(APP_NAME)
+        root.title("%s v%s" % (APP_NAME, APP_VERSION))
         root.configure(bg=BG)
         root.geometry("1320x900")
         root.minsize(1180, 820)
@@ -289,6 +290,8 @@ class App:
         tk.Label(header, text=APP_NAME, bg=BG, fg=TEXT, font=(FONT, 17, "bold")).pack(side="left")
         tk.Label(header, text="PDF 逐页盖章 · Excel 换抬头/LOGO/印章", bg=BG, fg=MUTED,
                  font=(FONT, 9)).pack(side="left", padx=(12, 0), pady=(5, 0))
+        tk.Label(header, text="v" + APP_VERSION, bg=BG, fg=MUTED,
+                 font=(FONT, 9)).pack(side="right", pady=(5, 0))
 
         main = tk.Frame(self.root, bg=BG)
         main.pack(fill="both", expand=True, padx=28, pady=(0, 20))
@@ -314,6 +317,8 @@ class App:
         self.btn_pdf.pack(side="left")
         self.btn_img = self.button(row, "选图片", self.pick_stamp_image, "ghost")
         self.btn_img.pack(side="left", padx=(8, 0))
+        self.btn_stamp_clear = self.button(row, "清空", self.clear_stamp, "ghost")
+        self.btn_stamp_clear.pack(side="right")
 
         info = tk.Frame(body, bg=CARD)
         info.pack(fill="x", pady=(12, 0))
@@ -574,6 +579,15 @@ class App:
             messagebox.showerror(APP_NAME, "图片打不开：\n%s" % e)
             return
         self._set_stamp(im, path, "图片")
+
+    def clear_stamp(self):
+        self.stamp_base = None
+        self.stamp_path = ""
+        self.stamp_thumb = None
+        self.thumb.configure(image="", text="")
+        self.stamp_name.configure(text="尚未选择印章")
+        self.stamp_hint.configure(text="支持含电子章的 PDF，或 PNG/JPG 图片")
+        self.refresh_preview()
 
     def pick_logo(self):
         path = filedialog.askopenfilename(
@@ -972,7 +986,8 @@ class App:
                     detail = xl.summary_text(summary)
                     if warnings:
                         detail += "；" + "；".join(warnings)
-                    self.queue.put(("ok", i, out, detail))
+                    changed = any(summary.values())
+                    self.queue.put(("ok", i, out, detail, changed))
                     continue
 
                 doc = fitz.open(src)
@@ -1018,10 +1033,13 @@ class App:
                     self.progress.configure(value=pct)
                     self.status.configure(text="正在处理  %d / %d" % (self.done_pages, self.total_pages))
                 elif kind == "ok":
-                    self._set_status(msg[1], "完成")
+                    unchanged = len(msg) > 4 and not msg[4]
+                    self._set_status(msg[1], "无改动" if unchanged else "完成")
                     self.last_out_dir = os.path.dirname(msg[2])
                     if len(msg) > 3 and msg[3]:
                         self._last_detail = msg[3]
+                    if unchanged:
+                        self.status.configure(text="有文件没有检测到可替换内容：%s" % msg[3], fg=ERR)
                     self._render_tree()
                 elif kind == "err":
                     self._set_status(msg[1], "失败")

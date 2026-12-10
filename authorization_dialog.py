@@ -227,10 +227,11 @@ class AuthorizationDialog:
         self.review_status.pack(fill="x", pady=(0, 8))
         table = ttk.Frame(self.review)
         table.pack(fill="both", expand=True)
-        self.results = ttk.Treeview(table, columns=("use", "file", "sheet", "score"),
+        self.results = ttk.Treeview(table, columns=("use", "file", "sheet", "score", "remove"),
                                     show="headings", height=7, selectmode="browse")
         for key, title, width in (("use", "替换", 64), ("file", "文件", 450),
-                                  ("sheet", "工作表", 165), ("score", "相似度", 80)):
+                                  ("sheet", "工作表", 165), ("score", "相似度", 80),
+                                  ("remove", "删除", 64)):
             self.results.heading(key, text=title)
             self.results.column(key, width=width, stretch=key == "file",
                                 anchor="w" if key in ("file", "sheet") else "center")
@@ -241,11 +242,13 @@ class AuthorizationDialog:
         self.results.bind("<<TreeviewSelect>>", self._preview_match)
         self.results.bind("<ButtonRelease-1>", self._click_checked)
         self.results.bind("<space>", lambda _event: self._toggle(self.results.selection()))
+        self.results.bind("<Delete>", self._delete_selected)
 
         controls = ttk.Frame(self.review)
         controls.pack(fill="x", pady=6)
         ttk.Button(controls, text="全选", command=lambda: self._set_all(True)).pack(side="left")
         ttk.Button(controls, text="全不选", command=lambda: self._set_all(False)).pack(side="left", padx=6)
+        ttk.Button(controls, text="删除未勾选", command=self._delete_unchosen).pack(side="left")
         self.preview_status = ttk.Label(controls, text="")
         self.preview_status.pack(side="left", padx=8)
 
@@ -280,14 +283,15 @@ class AuthorizationDialog:
         self.results.delete(*self.results.get_children())
         for index, match in enumerate(self.matches):
             self.results.insert("", "end", iid=str(index), values=(
-                "✓", os.path.basename(match.path), match.sheet, "%d%%" % round(100 * match.score)))
+                "✓", os.path.basename(match.path), match.sheet,
+                "%d%%" % round(100 * match.score), "✕"))
         if not self.matches:
             self.sample_status.configure(text="没有找到与样本相符的独立签章，未生成文件。")
             return
         self.setup.pack_forget()
         self.review.pack(fill="both", expand=True)
-        self.review_status.configure(text="找到 %d 处匹配。点击每行查看替换前后，点击「替换」列可取消勾选。"
-                                     % len(self.matches))
+        self.review_status.configure(text="找到 %d 处匹配。点击每行查看替换前后；「替换」列可勾选或取消；"
+                                         "「删除」列或 Delete 键可移除该行。" % len(self.matches))
         self._update_apply_button()
         self.results.selection_set("0")
         self.results.focus("0")
@@ -299,10 +303,53 @@ class AuthorizationDialog:
             self.sample_status.configure(text="已选中一枚独立签章，可重新框选或更换图片。")
 
     def _click_checked(self, event):
-        if self.results.identify_column(event.x) == "#1":
-            row = self.results.identify_row(event.y)
-            if row:
-                self._toggle((row,))
+        column = self.results.identify_column(event.x)
+        row = self.results.identify_row(event.y)
+        if not row:
+            return
+        if column == "#1":
+            self._toggle((row,))
+        elif column == "#5":
+            self._remove_matches({int(row)})
+
+    def _delete_selected(self, _event=None):
+        selection = self.results.selection()
+        if selection and not self.busy:
+            self._remove_matches({int(item) for item in selection})
+        return "break"
+
+    def _delete_unchosen(self):
+        if self.busy:
+            return
+        self._remove_matches(set(range(len(self.matches))) - self.checked)
+
+    def _remove_matches(self, indices):
+        if self.busy or not indices:
+            return
+        kept = [(i, match) for i, match in enumerate(self.matches)
+                if i not in indices or match.path in self.exported]
+        if len(kept) == len(self.matches):
+            return
+        self.matches = [match for _, match in kept]
+        self.checked = {new for new, (old, _) in enumerate(kept) if old in self.checked}
+        self.results.delete(*self.results.get_children())
+        for index, match in enumerate(self.matches):
+            use = ("已导出" if match.path in self.exported
+                   else "✓" if index in self.checked else "")
+            self.results.insert("", "end", iid=str(index), values=(
+                use, os.path.basename(match.path), match.sheet,
+                "%d%%" % round(100 * match.score), "✕"))
+        self.preview_status.configure(text="")
+        for label in self.previews:
+            label.configure(image="")
+            label.photo = None
+        if self.matches:
+            self.review_status.configure(text="保留 %d 处匹配，勾选的仍会替换。"
+                                              % len(self.matches))
+            self.results.selection_set("0")
+        else:
+            self.review_status.configure(text="已删除全部匹配，可「返回重选」重新查找。")
+        self._update_apply_button()
 
     def _toggle(self, selection):
         if self.busy or not selection:
