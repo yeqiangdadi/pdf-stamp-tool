@@ -1328,7 +1328,7 @@ def _picture_box(pic, scale):
 
 
 def _render_sheet(sheet, styles, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
-                  opacity=0.95, new_title="", picture_images=None):
+                  opacity=0.95, new_title="", picture_images=None, skip=None):
 
     W, H = sheet["width"], sheet["height"]
     pad = 20.0
@@ -1435,6 +1435,8 @@ def _render_sheet(sheet, styles, logo=None, stamp=None, size_mm=40.0, margin_mm=
         if p is stamp_box and stamp is not None:
             continue
         key = (p["drawing"], p["anchor_index"])
+        if skip and key in skip:
+            continue
         im = picture_images.get(key) if picture_images is not None else None
         data = p.get("data")
         if im is None and (not data or (picture_images is None and p["w"] * p["h"] > 0.55 * W * H)):

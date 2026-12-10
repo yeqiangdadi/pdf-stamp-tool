@@ -119,8 +119,12 @@ def sheet_view(path, part, match=None, replacement=None):
         return before, boxes
 
     pic, bounds = next((item for item in boxes if _key(item[0]) == (match.drawing, match.anchor)))
-    images[_key(pic)] = _fit_image(replacement, pic["w"] / pic["h"])
-    after, _ = xl._render_sheet(sheet, info["styles"], picture_images=images)
+    skip = set()
+    if replacement is None:
+        skip = {_key(pic)}
+    else:
+        images[_key(pic)] = _fit_image(replacement, pic["w"] / pic["h"])
+    after, _ = xl._render_sheet(sheet, info["styles"], picture_images=images, skip=skip)
     x0, y0, x1, y1 = bounds
     pad_x, pad_y = max(18, (x1 - x0) // 3), max(18, (y1 - y0) // 2)
     region = (max(0, x0 - pad_x), max(0, y0 - pad_y),
@@ -255,6 +259,8 @@ def _remap_drawing(pkg, drawing, selected, targets):
 def _clean_media(pkg, old_media):
     referenced = set()
     for name, data in pkg.files.items():
+        if name in pkg.removed:
+            continue
         owner = xl._owner_of_rels(name)
         if owner is None:
             continue
@@ -279,7 +285,7 @@ def _clean_media(pkg, old_media):
         pkg.files[content_types] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def _save_export(pkg, src, revision):
+def _save_export(pkg, src, revision, suffix="-授权签章已替换"):
     directory, name = os.path.split(src)
     directory = directory or "."
     stem, ext = os.path.splitext(name)
@@ -295,7 +301,7 @@ def _save_export(pkg, src, revision):
         number = 1
         while True:
             ending = "" if number == 1 else " (%d)" % number
-            dst = os.path.join(directory, stem + "-授权签章已替换" + ending + ext)
+            dst = os.path.join(directory, stem + suffix + ending + ext)
             try:
                 with open(dst, "xb"):
                     pass
@@ -313,23 +319,22 @@ def _save_export(pkg, src, revision):
             os.remove(temp)
 
 
-def replace_reviewed(src, matches, replacement):
-    """Export one workbook, using only the exact picture locations reviewed by the user."""
+def _reviewed_pictures(src, matches):
+    """Open the workbook once and re-verify every reviewed match against it."""
     if not matches:
-        raise ValueError("没有要替换的签章。")
+        raise ValueError("没有要处理的签章。")
     revision = file_revision(src)
     if any(match.path != src or match.revision != revision for match in matches):
         raise ValueError("源文件已变动，请重新匹配。")
     pkg = xl._Package(src)
     parts = {}
-    by_drawing = defaultdict(list)
-    old_media = set()
-    targets = {}
-    new_media = {}
+    pictures = []
+    seen = set()
     for match in matches:
         key = match.drawing, match.anchor
-        if key in targets:
+        if key in seen:
             continue
+        seen.add(key)
         if match.part not in parts:
             geom = xl.SheetGeom(ET.fromstring(pkg.files[match.part]))
             parts[match.part] = {_key(pic): pic for pic in xl._sheet_pics(
@@ -339,12 +344,109 @@ def replace_reviewed(src, matches, replacement):
             raise ValueError("匹配图片的位置已变化，请重新匹配。")
         if hashlib.sha256(pkg.files[pic["media"]]).digest() != match.digest:
             raise ValueError("匹配图片的内容已变化，请重新匹配。")
+        pictures.append(pic)
+    return pkg, revision, pictures
+
+
+def _drop_anchors(pkg, drawing, selected):
+    rels_part = xl._rels_part(drawing)
+    rels_root = ET.fromstring(pkg.files[rels_part])
+    rels = {element.get("Id"): element for element in rels_root}
+    xml = pkg.text(drawing)
+    anchors = list(xl._ANCHOR_RE.finditer(xml))
+    parsed = ET.fromstring(xml)
+    if len(anchors) != sum(xl._local(node.tag) in _ANCHORS for node in parsed):
+        raise ValueError("此工作表的图片对象结构无法安全删除。")
+    old_rids = set()
+    for pic in selected:
+        block = anchors[pic["anchor_index"]].group(0)
+        embeds = [match.group(3) for match in _EMBED.finditer(block)]
+        if embeds != [pic["rid"]]:
+            raise ValueError("匹配图片的位置已变化，请重新匹配。")
+        old_rids.add(pic["rid"])
+    for pic in sorted(selected, key=lambda item: item["anchor_index"], reverse=True):
+        block = anchors[pic["anchor_index"]]
+        xml = xml[:block.start()] + xml[block.end():]
+    pkg.put(drawing, xml)
+    referenced = {value for node in ET.fromstring(xml).iter() for value in node.attrib.values()}
+    for rid in old_rids - referenced:
+        rels_root.remove(rels[rid])
+    pkg.files[rels_part] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+
+
+def _drawing_is_empty(xml):
+    return re.search(r"<(?:[A-Za-z_][\w.-]*:)?(?:oneCellAnchor|twoCellAnchor|absoluteAnchor)\b",
+                     xml) is None
+
+
+def _drop_drawing(pkg, drawing):
+    """Detach a drawing part that no longer holds any object."""
+    targets = []
+    for name in list(pkg.files):
+        owner = xl._owner_of_rels(name)
+        if owner is None or not name.startswith("xl/worksheets/"):
+            continue
+        try:
+            root = ET.fromstring(pkg.files[name])
+        except ET.ParseError:
+            continue
+        for rel in list(root):
+            if rel.get("TargetMode") == "External":
+                continue
+            if xl._resolve(owner, rel.get("Target") or "") == drawing:
+                targets.append((owner, name, root, rel))
+
+    for owner, rels_name, root, rel in targets:
+        rid = rel.get("Id")
+        root.remove(rel)
+        pkg.files[rels_name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        if owner in pkg.files:
+            pkg.put(owner, re.sub(r'<drawing\b[^>]*r:id="%s"[^>]*/>' % re.escape(rid), "",
+                                  pkg.text(owner)))
+
+    content_types = "[Content_Types].xml"
+    if content_types in pkg.files:
+        root = ET.fromstring(pkg.files[content_types])
+        for child in list(root):
+            if (child.get("PartName") or "").lstrip("/") == drawing:
+                root.remove(child)
+        pkg.files[content_types] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    pkg.removed.add(drawing)
+    pkg.removed.add(xl._rels_part(drawing))
+
+
+def delete_reviewed(src, matches):
+    """Remove the exact picture locations reviewed by the user and export a copy."""
+    pkg, revision, pictures = _reviewed_pictures(src, matches)
+    by_drawing = defaultdict(list)
+    old_media = set()
+    for pic in pictures:
+        by_drawing[pic["drawing"]].append(pic)
+        old_media.add(pic["media"])
+    for drawing, selected in by_drawing.items():
+        _drop_anchors(pkg, drawing, selected)
+        if drawing in pkg.files and _drawing_is_empty(pkg.text(drawing)):
+            _drop_drawing(pkg, drawing)
+    _clean_media(pkg, old_media)
+    return _save_export(pkg, src, revision, suffix="-签章已删除")
+
+
+def replace_reviewed(src, matches, replacement):
+    """Export one workbook, using only the exact picture locations reviewed by the user."""
+    pkg, revision, pictures = _reviewed_pictures(src, matches)
+    old_media = set()
+    targets = {}
+    new_media = {}
+    for pic in pictures:
         aspect = round(pic["w"] / pic["h"], 4)
         if aspect not in new_media:
             new_media[aspect] = xl._add_media(pkg, xl._as_png(_fit_image(replacement, aspect)))
-        targets[key] = new_media[aspect]
+        targets[_key(pic)] = new_media[aspect]
         old_media.add(pic["media"])
-        by_drawing[match.drawing].append(pic)
+    by_drawing = defaultdict(list)
+    for pic in pictures:
+        by_drawing[pic["drawing"]].append(pic)
     for drawing, selected in by_drawing.items():
         _remap_drawing(pkg, drawing, selected, targets)
     _clean_media(pkg, old_media)

@@ -21,7 +21,7 @@ from authorization_dialog import AuthorizationDialog
 import excel_stamp as xl
 
 APP_NAME = "PDF / Excel 盖章"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PDFStampTool")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 

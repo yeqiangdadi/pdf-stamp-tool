@@ -64,7 +64,8 @@ class AuthorizationDialog:
         self.sheet_box.pack(side="left", padx=(8, 0))
         self.sheet_box.bind("<<ComboboxSelected>>", self._load_view)
 
-        ttk.Label(self.setup, text="在下方拖框选中一枚完整的授权签章。将查找已添加的 Excel 工作簿。").pack(
+        ttk.Label(self.setup, text="在下方拖框选中一枚完整的授权签章。将查找已添加的 Excel 工作簿；"
+                                   "不选新签章图片时，查找结果会被直接删除。").pack(
             anchor="w", pady=(0, 8))
         area = ttk.Frame(self.setup)
         area.pack(fill="both", expand=True)
@@ -90,7 +91,9 @@ class AuthorizationDialog:
         footer.pack(fill="x")
         self.replacement_button = ttk.Button(footer, text="选择新签章图片", command=self._pick_new)
         self.replacement_button.pack(side="left")
-        self.replacement_name = ttk.Label(footer, text="未选择")
+        self.clear_replacement_button = ttk.Button(footer, text="清除", command=self._clear_new)
+        self.clear_replacement_button.pack(side="left", padx=(6, 0))
+        self.replacement_name = ttk.Label(footer, text="未选择（查到后直接删除）")
         self.replacement_name.pack(side="left", padx=8)
         self.scan_button = ttk.Button(footer, text="查找并预览", command=self._scan, state="disabled")
         self.scan_button.pack(side="right")
@@ -197,13 +200,18 @@ class AuthorizationDialog:
         self.replacement_name.configure(text=os.path.basename(path))
         self._update_scan_button()
 
+    def _clear_new(self):
+        self.replacement = None
+        self.replacement_name.configure(text="未选择（查到后直接删除）")
+        self._update_scan_button()
+
     def _update_scan_button(self):
-        ready = self.sample is not None and self.replacement is not None and not self.busy
+        ready = self.sample is not None and not self.busy
         self.scan_button.configure(state="normal" if ready else "disabled")
 
     def _scan(self):
         sample = self.sample
-        if sample is None or self.replacement is None or self.busy:
+        if sample is None or self.busy:
             return
         self.file_box.configure(state="disabled")
         self.sheet_box.configure(state="disabled")
@@ -231,7 +239,7 @@ class AuthorizationDialog:
                                     show="headings", height=7, selectmode="browse")
         for key, title, width in (("use", "替换", 64), ("file", "文件", 450),
                                   ("sheet", "工作表", 165), ("score", "相似度", 80),
-                                  ("remove", "删除", 64)):
+                                  ("remove", "移除", 64)):
             self.results.heading(key, text=title)
             self.results.column(key, width=width, stretch=key == "file",
                                 anchor="w" if key in ("file", "sheet") else "center")
@@ -255,12 +263,14 @@ class AuthorizationDialog:
         compare = ttk.Frame(self.review)
         compare.pack(fill="x", pady=(2, 10))
         self.previews = []
+        self.compare_frames = []
         for caption in ("替换前", "替换后"):
             box = ttk.LabelFrame(compare, text=caption, padding=6)
             box.pack(side="left", fill="both", expand=True, padx=3)
             preview = ttk.Label(box, anchor="center")
             preview.pack(fill="both", expand=True)
             self.previews.append(preview)
+            self.compare_frames.append(box)
 
         footer = ttk.Frame(self.review)
         footer.pack(fill="x", side="bottom")
@@ -288,10 +298,16 @@ class AuthorizationDialog:
         if not self.matches:
             self.sample_status.configure(text="没有找到与样本相符的独立签章，未生成文件。")
             return
+        remove = self.replacement is None
+        self.results.heading("use", text="删除" if remove else "替换")
+        self.compare_frames[0].configure(text="删除前" if remove else "替换前")
+        self.compare_frames[1].configure(text="删除后" if remove else "替换后")
         self.setup.pack_forget()
         self.review.pack(fill="both", expand=True)
-        self.review_status.configure(text="找到 %d 处匹配。点击每行查看替换前后；「替换」列可勾选或取消；"
-                                         "「删除」列或 Delete 键可移除该行。" % len(self.matches))
+        action = "删除" if remove else "替换"
+        self.review_status.configure(text="找到 %d 处匹配。点击每行查看%s前后；勾选列可取消勾选；"
+                                         "「移除」列或 Delete 键可从本次结果中移除该行。"
+                                         % (len(self.matches), action))
         self._update_apply_button()
         self.results.selection_set("0")
         self.results.focus("0")
@@ -372,7 +388,8 @@ class AuthorizationDialog:
         self._update_apply_button()
 
     def _update_apply_button(self):
-        self.apply_button.configure(text="确认替换所选（%d 处）" % len(self.checked),
+        action = "删除" if self.replacement is None else "替换"
+        self.apply_button.configure(text="确认%s所选（%d 处）" % (action, len(self.checked)),
                                     state="normal" if self.checked and not self.busy else "disabled")
 
     def _preview_match(self, _event=None):
@@ -402,15 +419,18 @@ class AuthorizationDialog:
         for i in sorted(self.checked):
             jobs[self.matches[i].path].append(self.matches[i])
         replacement = self.replacement
+        remove = replacement is None
         self.apply_button.configure(state="disabled")
         self.back_button.configure(state="disabled")
 
         def work(progress):
             outputs, errors = {}, []
             for i, (path, matches) in enumerate(jobs.items(), 1):
-                progress("正在导出 %d / %d · %s" % (i, len(jobs), os.path.basename(path)))
+                progress("正在%s %d / %d · %s" % ("删除" if remove else "导出", i, len(jobs),
+                                                 os.path.basename(path)))
                 try:
-                    outputs[path] = stamps.replace_reviewed(path, matches, replacement)
+                    outputs[path] = (stamps.delete_reviewed(path, matches) if remove
+                                     else stamps.replace_reviewed(path, matches, replacement))
                 except Exception as exc:
                     errors.append((path, str(exc)))
             return outputs, errors
@@ -431,9 +451,11 @@ class AuthorizationDialog:
                 self.checked.discard(i)
         if outputs:
             self.app.last_out_dir = os.path.dirname(next(iter(outputs.values())))
+        verb, suffix = (("删除", "签章已删除") if self.replacement is None
+                        else ("替换", "授权签章已替换"))
         self.review_status.configure(
-            text="已导出 %d 个工作簿，共替换 %d 处。结果保存在各自原目录，文件名带「-授权签章已替换」。"
-                 % (len(outputs), count) if outputs else "未生成文件。")
+            text="已导出 %d 个工作簿，共%s %d 处。结果保存在各自原目录，文件名带「-%s」。"
+                 % (len(outputs), verb, count, suffix) if outputs else "未生成文件。")
         self._update_apply_button()
         self._show_errors("部分工作簿未导出", errors)
 
