@@ -17,6 +17,7 @@ import numpy as np
 import pymupdf as fitz
 from PIL import Image, ImageTk
 
+from authorization_dialog import AuthorizationDialog
 import excel_stamp as xl
 
 APP_NAME = "PDF / Excel 盖章"
@@ -502,10 +503,11 @@ class App:
         row = tk.Frame(body, bg=CARD)
         row.pack(fill="x", pady=(10, 0))
         self.button(row, "选择新 LOGO", self.pick_logo, "ghost").pack(side="left")
+        self.button(row, "批量替换授权签章", self._batch_authorization).pack(side="right")
+        self.button(row, "清除", self.clear_logo, "ghost").pack(side="right", padx=(0, 8))
         self.logo_lbl = tk.Label(row, text="未选择（不替换 LOGO）", bg=CARD, fg=MUTED,
                                  font=(FONT, 8), anchor="w")
         self.logo_lbl.pack(side="left", padx=(10, 0))
-        self.button(row, "清除", self.clear_logo, "ghost").pack(side="right")
 
         hint = tk.Label(body, text="原抬头留空 = 自动识别第一行公司名。新抬头可多行，直接回车换行。"
                                    "Excel 另存为「原名-已处理」；有章按原位替换，无章盖在内容右下。",
@@ -517,6 +519,16 @@ class App:
         self.old_title_var.trace_add("write", lambda *a: self.refresh_preview())
         self.new_title_text.bind("<KeyRelease>", lambda e: self._preview_soon())
         self.new_title_text.bind("<<Paste>>", lambda e: self._preview_soon())
+
+    def _batch_authorization(self):
+        if str(self.btn_run.cget("state")) == "disabled":
+            messagebox.showinfo(APP_NAME, "请等当前批次处理完再替换授权签章。", parent=self.root)
+            return
+        paths = [path for path, _, _ in self.files if is_excel(path)]
+        if not paths:
+            messagebox.showwarning(APP_NAME, "请先添加要查找的 Excel 文件。", parent=self.root)
+            return
+        AuthorizationDialog(self, paths, self._current_file())
 
     def _preview_soon(self):
         job = getattr(self, "_preview_job", None)

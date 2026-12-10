@@ -339,7 +339,23 @@ def _anchor_geom(anchor, geom):
     return None
 
 
-def _sheet_pics(pkg, sheet_part, geom):
+def _is_standalone_picture(anchor, pic, blip):
+    crop = _find(pic, "srcRect")
+    transform = _find(pic, "xfrm")
+    return (
+        pic in anchor
+        and len(list(_iter(pic, "blip"))) == 1
+        and (crop is None or all(_int(v) == 0 for v in crop.attrib.values()))
+        and (transform is None or not any(
+            transform.get(key) not in (None, "0", "false") for key in ("rot", "flipH", "flipV")
+        ))
+        and all(_local(node.tag) == "extLst" for node in blip)
+        and not any(_local(attr) in ("embed", "link") for node in blip.iter()
+                    if node is not blip for attr in node.attrib)
+    )
+
+
+def _sheet_pics(pkg, sheet_part, geom, *, measure_red=True):
     """收集工作表里所有图片：位置、尺寸、引用关系、红色占比。"""
     pics = []
     sheet_rels = _read_rels(pkg, sheet_part)
@@ -352,9 +368,9 @@ def _sheet_pics(pkg, sheet_part, geom):
         except ET.ParseError:
             continue
         arels = _read_rels(pkg, drel.resolved)
-        for anchor in root:
-            if _local(anchor.tag) not in ("oneCellAnchor", "twoCellAnchor", "absoluteAnchor"):
-                continue
+        anchors = (node for node in root if _local(node.tag) in (
+            "oneCellAnchor", "twoCellAnchor", "absoluteAnchor"))
+        for anchor_index, anchor in enumerate(anchors):
             pic_el = _find(anchor, "pic")
             if pic_el is None:
                 continue
@@ -379,11 +395,13 @@ def _sheet_pics(pkg, sheet_part, geom):
                 "target": rel.target,
                 "media": rel.resolved,
                 "x": g[0], "y": g[1], "w": g[2], "h": g[3],
-                "red": _red_ratio(data) if data else 0.0,
+                "red": _red_ratio(data) if data and measure_red else 0.0,
                 "name": _pic_name(pic_el),
                 "data": data if data and len(data) <= 1500000 else None,
                 "geom": geom,
                 "kind": _local(anchor.tag),
+                "anchor_index": anchor_index,
+                "standalone": _is_standalone_picture(anchor, pic_el, blip),
             })
     return pics
 
@@ -1294,11 +1312,27 @@ def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
 
     sheet = max(cand, key=_score)
 
+    return _render_sheet(sheet, styles, logo, stamp, size_mm, margin_mm, opacity, new_title)
+
+
+def _preview_scale(sheet):
+    padded_w = sheet["width"] + 40
+    padded_h = sheet["height"] + 40
+    return min(2000.0 / padded_w, 2800.0 / padded_h)
+
+
+def _picture_box(pic, scale):
+    x = int((pic["x"] + 20) * scale)
+    y = int((pic["y"] + 20) * scale)
+    return (x, y, x + max(1, int(pic["w"] * scale)), y + max(1, int(pic["h"] * scale)))
+
+
+def _render_sheet(sheet, styles, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
+                  opacity=0.95, new_title="", picture_images=None):
+
     W, H = sheet["width"], sheet["height"]
     pad = 20.0
-    scale = 2000.0 / (W + pad * 2)
-    if (H + pad * 2) * scale > 2800.0:
-        scale = 2800.0 / (H + pad * 2)
+    scale = _preview_scale(sheet)
     iw, ih = int((W + pad * 2) * scale), int((H + pad * 2) * scale)
     canvas = Image.new("RGB", (max(iw, 320), max(ih, 200)), "#e6ebf2")
     d = ImageDraw.Draw(canvas)
@@ -1400,20 +1434,23 @@ def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
             continue
         if p is stamp_box and stamp is not None:
             continue
+        key = (p["drawing"], p["anchor_index"])
+        im = picture_images.get(key) if picture_images is not None else None
         data = p.get("data")
-        if not data or p["w"] * p["h"] > 0.55 * W * H:
+        if im is None and (not data or (picture_images is None and p["w"] * p["h"] > 0.55 * W * H)):
             continue
-        try:
-            im = Image.open(io.BytesIO(data))
-            im.load()
-            im = im.convert("RGBA")
-        except Exception:
-            continue
-        tw, th = max(1, int(p["w"] * scale)), max(1, int(p["h"] * scale))
+        if im is None:
+            try:
+                with Image.open(io.BytesIO(data)) as source:
+                    im = source.convert("RGBA")
+            except Exception:
+                continue
+        left, top, right, bottom = _picture_box(p, scale)
+        tw, th = right - left, bottom - top
         if tw * th > 6000000:
             continue
         im = im.resize((tw, th), Image.LANCZOS)
-        canvas.paste(im, (int(X(p["x"])), int(Y(p["y"]))), im)
+        canvas.paste(im, (left, top), im)
 
     logo_box = sheet["logo"]
     if logo is not None and logo_box:
