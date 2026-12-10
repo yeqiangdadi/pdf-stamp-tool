@@ -382,6 +382,8 @@ def _sheet_pics(pkg, sheet_part, geom):
                 "red": _red_ratio(data) if data else 0.0,
                 "name": _pic_name(pic_el),
                 "data": data if data and len(data) <= 1500000 else None,
+                "geom": geom,
+                "kind": _local(anchor.tag),
             })
     return pics
 
@@ -583,10 +585,23 @@ def _analyze(pkg):
         pics = _sheet_pics(pkg, part, geom)
         W, H = _content_extent(root, geom, merges, pics, shared)
 
-        stamps = [p for p in pics
-                  if p["red"] >= 0.03 and 0.45 < p["w"] / max(p["h"], 1) < 2.2
-                  and p["x"] + p["w"] / 2 >= 0.5 * W and p["y"] + p["h"] / 2 >= 0.5 * H]
-        stamp = max(stamps, key=lambda p: p["red"]) if stamps else None
+        def _is_stamp(p):
+            w, h = p["w"], p["h"]
+            if w < 8 or h < 8 or p["red"] < 0.08:
+                return False
+            if p["y"] < 0.3 * H:
+                return False
+            if not 0.45 <= w / h <= 2.4:
+                return False
+            if w > 0.35 * W or h > 0.5 * H:
+                return False
+            return True
+
+        stamps = [p for p in pics if _is_stamp(p)]
+        stamp = (max(stamps, key=lambda p: p["red"] * 2.0
+                     + 0.5 * (p["x"] + p["w"] / 2) / max(W, 1)
+                     + 0.5 * (p["y"] + p["h"] / 2) / max(H, 1))
+                 if stamps else None)
 
         def _is_logo(p):
             w, h = p["w"], p["h"]
@@ -693,8 +708,20 @@ def inspect(path):
 
 # ---------------------------------------------------------------- 文字替换
 
-def _literal_replace(pkg, old, new):
-    esc_old, esc_new = escape(old), escape(new)
+def _norm(s):
+    return re.sub(r"\s+", " ", (s or "").replace("\xa0", " ")).strip()
+
+
+def _first_line(s):
+    return re.split(r"[\r\n]", s or "", 1)[0]
+
+
+def _replace_literal_texts(pkg, old, new):
+    """只改纯文本节点，不碰公式（<f>）和数值缓存（<v>）。"""
+    tags = ("t", "oddHeader", "oddFooter", "evenHeader", "evenFooter",
+            "firstHeader", "firstFooter")
+    pat = re.compile(r"<(%s)\b[^>]*>(.*?)</\1>" % "|".join(tags), re.S)
+    target = _norm(old)
     total = 0
     for name in list(pkg.files):
         if not name.endswith(".xml") or name == "[Content_Types].xml":
@@ -705,10 +732,19 @@ def _literal_replace(pkg, old, new):
             text = pkg.text(name)
         except UnicodeDecodeError:
             continue
-        if esc_old in text:
-            total += text.count(esc_old)
-            pkg.put(name, text.replace(esc_old, esc_new))
+
+        def repl(m):
+            nonlocal total
+            if _norm(_unescape_all(m.group(2))) != target:
+                return m.group(0)
+            total += 1
+            return "<%s>%s</%s>" % (m.group(1), escape(new), m.group(1))
+
+        out = pat.sub(repl, text)
+        if out != text:
+            pkg.put(name, out)
     return total
+
 
 
 def _replace_in_shared(pkg, old, new):
@@ -734,36 +770,49 @@ def _replace_in_shared(pkg, old, new):
     return count
 
 
-def _replace_inline_cell(pkg, sheet_part, ref, old, new):
+def _rewrite_cell(pkg, sheet_part, ref, value, force=False):
+    """把单元格直接改成纯文本（去掉公式/共享字符串引用），保留样式。"""
     if not pkg.exists(sheet_part):
         return 0
     text = pkg.text(sheet_part)
-    pat = re.compile(r'<c\b[^>]*\br="%s"[^>]*>.*?</c>' % re.escape(ref), re.S)
+    pat = re.compile(r'<c\b[^>]*\br="%s"(?=[\s/>])[^>]*?(?:/>|>.*?</c>)'
+                     % re.escape(ref), re.S)
     m = pat.search(text)
     if not m:
         return 0
     cell = m.group(0)
-    is_el = re.search(r"<is>.*?</is>", cell, re.S)
-    if not is_el:
+    if not force and "<f" not in cell and re.search(r'\bt="s"', cell):
         return 0
-    current = _unescape_all("".join(re.findall(r"<t[^>]*>(.*?)</t>", is_el.group(0), re.S)))
-    if current.strip() != old.strip():
-        return 0
-    rpr = re.search(r"<r>\s*(<rPr>.*?</rPr>)", is_el.group(0), re.S)
-    new_cell = cell[:is_el.start()] + '<is>%s<t xml:space="preserve">%s</t></is>' % (
-        rpr.group(1) if rpr else "", escape(new)) + cell[is_el.end():]
+    sm = re.search(r'\bs="(\d+)"', cell)
+    attrs = ' r="%s"' % ref + (' s="%s"' % sm.group(1) if sm else "")
+    new_cell = '<c%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (
+        attrs, escape(value))
     pkg.put(sheet_part, text[:m.start()] + new_cell + text[m.end():])
     return 1
 
 
 def _replace_title(pkg, old, new, sheets):
-    total = _literal_replace(pkg, old, new)
+    total = 0
+    o_full = _norm(old)
+    o_first = _norm(_first_line(old))
+    n_first = _first_line(new).strip()
+    done = set()
+    for sh in sheets:
+        for t in sh["titles"]:
+            cur = _norm(t["text"])
+            if cur == o_full:
+                val, force = new, False
+            elif o_first and cur == o_first:
+                val, force = n_first, True
+            else:
+                continue
+            key = (sh["part"], t["ref"])
+            if key in done:
+                continue
+            total += _rewrite_cell(pkg, sh["part"], t["ref"], val, force=force)
+            done.add(key)
     total += _replace_in_shared(pkg, old, new)
-    if total == 0:
-        for sh in sheets:
-            for t in sh["titles"]:
-                if t["text"].strip() == old.strip():
-                    total += _replace_inline_cell(pkg, sh["part"], t["ref"], old, new)
+    total += _replace_literal_texts(pkg, old, new)
     return total
 
 
@@ -779,7 +828,66 @@ def _add_media(pkg, data):
     return name
 
 
-def _replace_pic(pkg, pic, png):
+_ANCHOR_RE = re.compile(
+    r"<(?:[A-Za-z_][\w.-]*:)?(oneCellAnchor|twoCellAnchor|absoluteAnchor)\b[^>]*>"
+    r"(?:(?!<(?:[A-Za-z_][\w.-]*:)?(?:oneCellAnchor|twoCellAnchor|absoluteAnchor)\b).)*?"
+    r"</(?:[A-Za-z_][\w.-]*:)?\1>", re.S)
+
+
+def _marker_xml(p, tag, geom, x, y):
+    c, co, r, ro = _pos_marker(geom, x, y)
+    return ("<{p}{t}><{p}col>{c}</{p}col><{p}colOff>{co}</{p}colOff>"
+            "<{p}row>{r}</{p}row><{p}rowOff>{ro}</{p}rowOff></{p}{t}>").format(
+        p=p, t=tag, c=c, co=co, r=r, ro=ro)
+
+
+def _set_anchor_geom(pkg, pic, x, y, w, h):
+    """改图片锚点位置/尺寸（保持图片比例后调用）。"""
+    name = pic["drawing"]
+    if not pkg.exists(name):
+        return False
+    text = pkg.text(name)
+    m = None
+    for blk in _ANCHOR_RE.finditer(text):
+        if re.search(r'embed="%s"' % re.escape(pic["rid"]), blk.group(0)):
+            m = blk
+            break
+    if m is None:
+        return False
+    block = m.group(0)
+    pm = re.match(r"<([A-Za-z_][\w.-]*:)?(oneCellAnchor|twoCellAnchor|absoluteAnchor)",
+                  block)
+    p = pm.group(1) or ""
+    kind = pm.group(2)
+    cx, cy = int(round(w * EMU_PX)), int(round(h * EMU_PX))
+
+    def put_marker(tag, mx, my):
+        nonlocal block
+        xml = _marker_xml(p, tag, pic["geom"], mx, my)
+        pat = r"<%s%s\b[^>]*>.*?</%s%s>" % (re.escape(p), tag, re.escape(p), tag)
+        if re.search(pat, block, re.S):
+            block = re.sub(pat, lambda _: xml, block, count=1, flags=re.S)
+        else:
+            block = block.replace("<%s%s/>" % (p, tag), xml, 1)
+
+    if kind == "twoCellAnchor":
+        put_marker("from", x, y)
+        put_marker("to", x + w, y + h)
+    else:
+        if kind == "oneCellAnchor":
+            put_marker("from", x, y)
+        elif kind == "absoluteAnchor":
+            block = re.sub(r"<%spos\b[^>]*>" % re.escape(p),
+                           '<%spos x="%d" y="%d"/>' % (p, int(round(x * EMU_PX)),
+                                                       int(round(y * EMU_PX))),
+                           block, count=1)
+        block = re.sub(r"<%sext\b[^>]*>" % re.escape(p),
+                       '<%sext cx="%d" cy="%d"/>' % (p, cx, cy), block, count=1)
+    pkg.put(name, text[:m.start()] + block + text[m.end():])
+    return True
+
+
+def _replace_pic(pkg, pic, png, fit=True):
     media = _add_media(pkg, png)
     target = pic["target"]
     if target.startswith("/"):
@@ -787,6 +895,18 @@ def _replace_pic(pkg, pic, png):
     else:
         new_target = posixpath.relpath(media, posixpath.dirname(pic["drawing"]))
     _set_rel_target(pkg, pic["rels"], pic["rid"], new_target)
+    if fit:
+        try:
+            im = Image.open(io.BytesIO(png))
+            iw, ih = im.size
+            bw, bh = pic["w"], pic["h"]
+            if iw > 0 and ih > 0 and bw >= 8 and bh >= 8:
+                r = min(bw / iw, bh / ih)
+                w, h = iw * r, ih * r
+                _set_anchor_geom(pkg, pic, pic["x"] + (bw - w) / 2.0,
+                                 pic["y"] + (bh - h) / 2.0, w, h)
+        except Exception:
+            pass
 
 
 def _owner_of_rels(rels_name):
@@ -1305,16 +1425,17 @@ def render_preview(path, logo=None, stamp=None, size_mm=40.0, margin_mm=8.0,
         canvas.paste(lg, (int(lx), int(ly)), lg)
 
     if stamp is not None:
-        sw = _px(size_mm)
-        sh_ = sw * stamp.height / max(1, stamp.width)
-        if stamp_box:
-            bx, by, bw, bh = stamp_box["x"], stamp_box["y"], stamp_box["w"], stamp_box["h"]
-        else:
-            bx = max(0.0, W - _px(margin_mm) - sw)
-            by = max(0.0, H - _px(margin_mm) - sh_)
-            bw, bh = sw, sh_
         sg = _apply_opacity(stamp.convert("RGBA"), opacity)
-        tw, th = max(1, int(bw * scale)), max(1, int(bh * scale))
+        if stamp_box:
+            lw, lh = _fit_box(sg.width, sg.height, stamp_box["w"], stamp_box["h"])
+            bx = stamp_box["x"] + (stamp_box["w"] - lw) / 2
+            by = stamp_box["y"] + (stamp_box["h"] - lh) / 2
+        else:
+            lw = _px(size_mm)
+            lh = lw * sg.height / max(1, sg.width)
+            bx = max(0.0, W - _px(margin_mm) - lw)
+            by = max(0.0, H - _px(margin_mm) - lh)
+        tw, th = max(1, int(lw * scale)), max(1, int(lh * scale))
         sg = sg.resize((tw, th), Image.LANCZOS)
         canvas.paste(sg, (int(X(bx)), int(Y(by))), sg)
 
